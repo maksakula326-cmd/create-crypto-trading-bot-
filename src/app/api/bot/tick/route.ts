@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { ensureSchema } from "@/db/ensure";
 import { botSettings, trades } from "@/db/schema";
+import { getLiveTradingStatus, newOrderLinkId, placeSpotMarketOrder } from "@/lib/bybit";
 import { SUPPORTED_PAIRS, getMarketSnapshot, type TradingPair } from "@/lib/market";
 
 export const dynamic = "force-dynamic";
@@ -36,6 +37,7 @@ export async function POST(request: Request) {
     const quantity = Number(settings.positionQuantity);
     const entryPrice = Number(settings.entryPrice);
     const availableBalance = Number(settings.availableBalance);
+    const live = getLiveTradingStatus().enabled;
     const thresholds = riskThresholds[
       settings.riskProfile in riskThresholds
         ? (settings.riskProfile as keyof typeof riskThresholds)
@@ -60,8 +62,24 @@ export async function POST(request: Request) {
           (market.price - entryPrice) / entryPrice <= -stopLoss));
 
     if (quantity > 0 && shouldClose) {
-      const amount = market.price * quantity;
-      const pnl = (market.price - entryPrice) * quantity;
+      let executionPrice = market.price;
+      let executionQuantity = quantity;
+      let orderId: string | null = null;
+
+      if (live) {
+        const execution = await placeSpotMarketOrder({
+          symbol: pair.replace("/", ""),
+          side: "Sell",
+          qty: quantity.toFixed(12),
+          orderLinkId: newOrderLinkId(),
+        });
+        if (execution.price > 0) executionPrice = execution.price;
+        if (execution.quantity > 0) executionQuantity = execution.quantity;
+        orderId = execution.orderId;
+      }
+
+      const amount = executionPrice * executionQuantity;
+      const pnl = (executionPrice - entryPrice) * executionQuantity;
       await db.transaction(async (transaction) => {
         await transaction
           .update(botSettings)
@@ -79,18 +97,28 @@ export async function POST(request: Request) {
         await transaction.insert(trades).values({
           side: "SELL",
           pair,
-          price: market.price.toFixed(8),
-          quantity: quantity.toFixed(12),
+          price: executionPrice.toFixed(8),
+          quantity: executionQuantity.toFixed(12),
           amount: money(amount),
           pnl: money(pnl),
           strategy: settings.strategy,
+          orderId,
           createdAt: now,
         });
       });
 
       return Response.json({
         ok: true,
-        trade: { side: "SELL", pair, price: market.price, quantity, amount, pnl, createdAt: now },
+        trade: {
+          side: "SELL",
+          pair,
+          price: executionPrice,
+          quantity: executionQuantity,
+          amount,
+          pnl,
+          orderId,
+          createdAt: now,
+        },
         marketPrice: market.price,
         reason: action === "close" ? "manual-close" : "risk-target",
       });
@@ -110,14 +138,32 @@ export async function POST(request: Request) {
       return Response.json({ ok: true, trade: null, marketPrice: market.price, reason: "low-balance" });
     }
 
-    const boughtQuantity = orderAmount / market.price;
+    let executionPrice = market.price;
+    let boughtQuantity = orderAmount / market.price;
+    let spentAmount = orderAmount;
+    let orderId: string | null = null;
+
+    if (live) {
+      const execution = await placeSpotMarketOrder({
+        symbol: pair.replace("/", ""),
+        side: "Buy",
+        qty: orderAmount.toFixed(2),
+        quoteAmount: true,
+        orderLinkId: newOrderLinkId(),
+      });
+      if (execution.price > 0) executionPrice = execution.price;
+      if (execution.quantity > 0) boughtQuantity = execution.quantity;
+      if (execution.amount > 0) spentAmount = execution.amount;
+      orderId = execution.orderId;
+    }
+
     await db.transaction(async (transaction) => {
       await transaction
         .update(botSettings)
         .set({
-          availableBalance: money(availableBalance - orderAmount),
+          availableBalance: money(availableBalance - spentAmount),
           positionQuantity: boughtQuantity.toFixed(12),
-          entryPrice: market.price.toFixed(8),
+          entryPrice: executionPrice.toFixed(8),
           totalTrades: settings.totalTrades + 1,
           lastTradeAt: now,
           updatedAt: now,
@@ -126,11 +172,12 @@ export async function POST(request: Request) {
       await transaction.insert(trades).values({
         side: "BUY",
         pair,
-        price: market.price.toFixed(8),
+        price: executionPrice.toFixed(8),
         quantity: boughtQuantity.toFixed(12),
-        amount: money(orderAmount),
+        amount: money(spentAmount),
         pnl: "0.00",
         strategy: settings.strategy,
+        orderId,
         createdAt: now,
       });
     });
@@ -140,10 +187,11 @@ export async function POST(request: Request) {
       trade: {
         side: "BUY",
         pair,
-        price: market.price,
+        price: executionPrice,
         quantity: boughtQuantity,
-        amount: orderAmount,
+        amount: spentAmount,
         pnl: 0,
+        orderId,
         createdAt: now,
       },
       marketPrice: market.price,
@@ -151,6 +199,7 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     console.error("Bot tick error:", error);
-    return Response.json({ error: "Не удалось выполнить шаг симуляции" }, { status: 500 });
+    const message = error instanceof Error ? error.message : "Не удалось выполнить шаг симуляции";
+    return Response.json({ error: message }, { status: 500 });
   }
 }

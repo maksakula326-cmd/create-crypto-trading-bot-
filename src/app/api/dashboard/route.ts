@@ -3,7 +3,9 @@ import { NextRequest } from "next/server";
 import { db } from "@/db";
 import { ensureSchema } from "@/db/ensure";
 import { botSettings, trades } from "@/db/schema";
+import { getLiveTradingStatus } from "@/lib/bybit";
 import {
+  EXCHANGE,
   getMarketBoard,
   getMarketSnapshot,
   SUPPORTED_PAIRS,
@@ -47,8 +49,11 @@ export async function GET(request: NextRequest) {
     const availableBalance = Number(settings.availableBalance);
     const unrealizedPnl = quantity > 0 ? (market.price - entryPrice) * quantity : 0;
     const equity = availableBalance + quantity * market.price;
+    const liveTrading = getLiveTradingStatus();
 
     return Response.json({
+      exchange: EXCHANGE,
+      liveTrading,
       settings: {
         status: settings.status,
         pair,

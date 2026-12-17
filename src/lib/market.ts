@@ -1,3 +1,6 @@
+import { bybitBaseUrl } from "@/lib/bybit";
+
+export const EXCHANGE = "bybit";
 export const SUPPORTED_PAIRS = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"] as const;
 export type TradingPair = (typeof SUPPORTED_PAIRS)[number];
 export type ChartRange = "1D" | "1W" | "1M";
@@ -10,8 +13,10 @@ export type MarketSnapshot = {
   low24h: number;
   volume24h: number;
   chartPrices: number[];
-  source: "binance" | "fallback";
+  source: "bybit" | "fallback";
 };
+
+const BYBIT_REST = bybitBaseUrl();
 
 const fallbackMarkets: Record<TradingPair, Omit<MarketSnapshot, "pair" | "chartPrices" | "source">> = {
   "BTC/USDT": { price: 67482.16, changePercent: 2.38, high24h: 68190, low24h: 65744, volume24h: 18320.6 },
@@ -21,9 +26,23 @@ const fallbackMarkets: Record<TradingPair, Omit<MarketSnapshot, "pair" | "chartP
 };
 
 const rangeSettings: Record<ChartRange, { interval: string; limit: number }> = {
-  "1D": { interval: "30m", limit: 48 },
-  "1W": { interval: "4h", limit: 42 },
-  "1M": { interval: "1d", limit: 30 },
+  "1D": { interval: "30", limit: 48 },
+  "1W": { interval: "240", limit: 42 },
+  "1M": { interval: "D", limit: 30 },
+};
+
+type BybitTicker = {
+  symbol?: string;
+  lastPrice?: string;
+  price24hPcnt?: string;
+  highPrice24h?: string;
+  lowPrice24h?: string;
+  turnover24h?: string;
+  volume24h?: string;
+};
+
+type BybitKlineResult = {
+  result?: { list?: string[][] };
 };
 
 function makeFallbackChart(pair: TradingPair, price: number, range: ChartRange): number[] {
@@ -38,43 +57,52 @@ function makeFallbackChart(pair: TradingPair, price: number, range: ChartRange):
   });
 }
 
+async function fetchBybitJson(path: string, timeoutMs: number): Promise<unknown> {
+  const response = await fetch(`${BYBIT_REST}${path}`, {
+    cache: "no-store",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new Error(`Bybit HTTP ${response.status}`);
+  return (await response.json()) as unknown;
+}
+
+function parseTicker(pair: TradingPair, payload: unknown): MarketSnapshot | null {
+  const list = (payload as { result?: { list?: BybitTicker[] } })?.result?.list;
+  const ticker = list?.find((item) => item.symbol === pair.replace("/", "")) ?? list?.[0];
+  if (!ticker) return null;
+
+  const price = Number(ticker.lastPrice);
+  if (!Number.isFinite(price) || price <= 0) return null;
+
+  const changeRaw = Number(ticker.price24hPcnt);
+  return {
+    pair,
+    price,
+    changePercent: Number.isFinite(changeRaw) ? changeRaw * 100 : 0,
+    high24h: Number(ticker.highPrice24h) || price,
+    low24h: Number(ticker.lowPrice24h) || price,
+    volume24h: Number(ticker.turnover24h) || Number(ticker.volume24h) || 0,
+    chartPrices: [],
+    source: "bybit",
+  };
+}
+
 export async function getMarketBoard(): Promise<MarketSnapshot[]> {
-  const symbols = encodeURIComponent(JSON.stringify(SUPPORTED_PAIRS.map((pair) => pair.replace("/", ""))));
-
   try {
-    const response = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbols=${symbols}`, {
-      cache: "no-store",
-      signal: AbortSignal.timeout(3500),
-    });
-    if (!response.ok) throw new Error("Market board unavailable");
+    const snapshots = await Promise.all(
+      SUPPORTED_PAIRS.map(async (pair) => {
+        const payload = await fetchBybitJson(
+          `/v5/market/tickers?category=spot&symbol=${pair.replace("/", "")}`,
+          3500,
+        );
+        return parseTicker(pair, payload);
+      }),
+    );
 
-    const tickers = (await response.json()) as Array<{
-      symbol?: string;
-      lastPrice?: string;
-      priceChangePercent?: string;
-      highPrice?: string;
-      lowPrice?: string;
-      quoteVolume?: string;
-    }>;
-    const tickerBySymbol = new Map(tickers.map((ticker) => [ticker.symbol, ticker]));
-
-    return SUPPORTED_PAIRS.map((pair) => {
-      const fallback = fallbackMarkets[pair];
-      const ticker = tickerBySymbol.get(pair.replace("/", ""));
-      const price = Number(ticker?.lastPrice);
-      if (!ticker || !Number.isFinite(price) || price <= 0) {
-        return { pair, ...fallback, chartPrices: [], source: "fallback" as const };
-      }
-      return {
-        pair,
-        price,
-        changePercent: Number(ticker.priceChangePercent) || 0,
-        high24h: Number(ticker.highPrice) || price,
-        low24h: Number(ticker.lowPrice) || price,
-        volume24h: Number(ticker.quoteVolume) || 0,
-        chartPrices: [],
-        source: "binance" as const,
-      };
+    return SUPPORTED_PAIRS.map((pair, index) => {
+      const snapshot = snapshots[index];
+      if (snapshot) return snapshot;
+      return { pair, ...fallbackMarkets[pair], chartPrices: [], source: "fallback" as const };
     });
   } catch {
     return SUPPORTED_PAIRS.map((pair) => ({
@@ -90,7 +118,6 @@ export async function getMarketSnapshot(
   pair: TradingPair,
   range: ChartRange = "1D",
 ): Promise<MarketSnapshot> {
-  const symbol = pair.replace("/", "");
   const fallback = fallbackMarkets[pair];
   let price = fallback.price;
   let changePercent = fallback.changePercent;
@@ -101,49 +128,43 @@ export async function getMarketSnapshot(
   let chartPrices: number[] = [];
 
   const requests = await Promise.allSettled([
-    fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${symbol}`, {
-      cache: "no-store",
-      signal: AbortSignal.timeout(4000),
-    }),
-    fetch(
-      `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${rangeSettings[range].interval}&limit=${rangeSettings[range].limit}`,
-      { cache: "no-store", signal: AbortSignal.timeout(4000) },
+    fetchBybitJson(`/v5/market/tickers?category=spot&symbol=${pair.replace("/", "")}`, 4000),
+    fetchBybitJson(
+      `/v5/market/kline?category=spot&symbol=${pair.replace("/", "")}&interval=${rangeSettings[range].interval}&limit=${rangeSettings[range].limit}`,
+      4000,
     ),
   ]);
 
   const tickerResult = requests[0];
-  if (tickerResult.status === "fulfilled" && tickerResult.value.ok) {
+  if (tickerResult.status === "fulfilled") {
     try {
-      const ticker = (await tickerResult.value.json()) as {
-        lastPrice?: string;
-        priceChangePercent?: string;
-        highPrice?: string;
-        lowPrice?: string;
-        quoteVolume?: string;
-      };
-      const nextPrice = Number(ticker.lastPrice);
-      if (Number.isFinite(nextPrice) && nextPrice > 0) {
-        price = nextPrice;
-        changePercent = Number(ticker.priceChangePercent) || 0;
-        high24h = Number(ticker.highPrice) || price;
-        low24h = Number(ticker.lowPrice) || price;
-        volume24h = Number(ticker.quoteVolume) || 0;
+      const snapshot = parseTicker(pair, tickerResult.value);
+      if (snapshot) {
+        price = snapshot.price;
+        changePercent = snapshot.changePercent;
+        high24h = snapshot.high24h;
+        low24h = snapshot.low24h;
+        volume24h = snapshot.volume24h;
         receivedTicker = true;
       }
     } catch {
-      // Use the built-in paper-market snapshot when the response is malformed.
+      // Используем встроенный снимок бумажного рынка при повреждённом ответе.
     }
   }
 
   const candlesResult = requests[1];
-  if (candlesResult.status === "fulfilled" && candlesResult.value.ok) {
+  if (candlesResult.status === "fulfilled") {
     try {
-      const candles = (await candlesResult.value.json()) as unknown[][];
-      chartPrices = candles
+      const payload = candlesResult.value as BybitKlineResult;
+      const closes = (payload.result?.list ?? [])
         .map((candle) => Number(candle[4]))
         .filter((value) => Number.isFinite(value) && value > 0);
+      if (closes.length > 0) {
+        // Bybit возвращает свечи от новых к старым — разворачиваем в хронологическом порядке.
+        chartPrices = closes.reverse();
+      }
     } catch {
-      // A synthetic but stable curve keeps the dashboard useful offline.
+      // Синтетическая, но стабильная кривая сохраняет работоспособность дашборда офлайн.
     }
   }
 
@@ -159,6 +180,6 @@ export async function getMarketSnapshot(
     low24h,
     volume24h,
     chartPrices,
-    source: receivedTicker ? "binance" : "fallback",
+    source: receivedTicker ? "bybit" : "fallback",
   };
 }

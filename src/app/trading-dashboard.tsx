@@ -30,6 +30,8 @@ type Settings = {
 };
 
 type DashboardData = {
+  exchange?: string;
+  liveTrading?: { enabled: boolean; configured: boolean; testnet: boolean; reason: string | null };
   settings: Settings;
   market: MarketSnapshot;
   markets: MarketSnapshot[];
@@ -336,6 +338,14 @@ export default function TradingDashboard() {
   const positionValue = data ? data.settings.positionQuantity * data.market.price : 0;
   const currentPair = config?.pair ?? data?.settings.pair ?? "BTC/USDT";
   const isRunning = data?.settings.status === "running";
+  const liveEnabled = data?.liveTrading?.enabled ?? false;
+  const liveTestnet = data?.liveTrading?.testnet ?? false;
+  const exchangeName = (data?.exchange ?? "bybit").toUpperCase();
+  const modeLabel = liveEnabled
+    ? liveTestnet
+      ? "BYBIT TESTNET · реальные ордера на тестнете"
+      : "BYBIT · реальная торговля"
+    : "PAPER TRADING · без реальных ордеров";
 
   const chartLabels = useMemo(() => {
     if (range === "1D") return ["00:00", "06:00", "12:00", "18:00", "Сейчас"];
@@ -519,7 +529,7 @@ export default function TradingDashboard() {
               <p>Рынок меняется. Ваша стратегия работает.</p>
             </div>
             <div className="intro-right">
-              <div className="paper-label"><span className="paper-dot" /> PAPER TRADING <span className="paper-label-separator">·</span> Без реальных ордеров</div>
+              <div className="paper-label"><span className="paper-dot" /> {modeLabel}</div>
               <span className="last-sync">{lastUpdated ? `Обновлено ${lastUpdated.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}` : "Подключаемся к рынку…"}</span>
             </div>
           </div>
@@ -535,7 +545,7 @@ export default function TradingDashboard() {
           <section className="market-section" id="market">
             <div className="section-heading market-heading">
               <div><span className="section-kicker">РЫНОК СЕЙЧАС</span><h2>Избранные активы</h2></div>
-              <span className="market-feed-label"><i />{data?.market.source === "binance" ? "Данные Binance" : "Демо-поток"} <span>·</span> обновление каждые 15 сек</span>
+              <span className="market-feed-label"><i />{data?.market.source === "bybit" ? `Данные ${exchangeName}` : "Демо-поток"} <span>·</span> обновление каждые 15 сек</span>
             </div>
             <div className="market-grid">
               {(data?.markets ?? pairs.map((pair) => ({ pair, price: 0, changePercent: 0, high24h: 0, low24h: 0, volume24h: 0, chartPrices: [], source: "fallback" as const }))).map((market, index) => {
@@ -628,7 +638,7 @@ export default function TradingDashboard() {
                 {busy === "start" || busy === "stop" ? "Секунду…" : isRunning ? "Приостановить бота" : "Запустить бота"}
                 <Icon name="arrow-right" size={17} />
               </button>
-              <div className="bot-disclaimer"><Icon name="shield" size={14} /><span>Только симуляция. Реальные средства не используются.</span></div>
+              <div className="bot-disclaimer"><Icon name="shield" size={14} /><span>{liveEnabled ? (liveTestnet ? "Реальные ордера на Bybit Testnet. Риск ограничен тестовой сетью." : "Внимание: реальная торговля на Bybit. Ограничьте размер сделки.") : "Только симуляция. Реальные средства не используются."}</span></div>
 
               {data && data.settings.positionQuantity > 0 && (
                 <div className="open-position-card">

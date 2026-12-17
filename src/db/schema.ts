@@ -35,5 +35,6 @@ export const trades = pgTable("trades", {
   amount: numeric("amount", { precision: 14, scale: 2 }).notNull(),
   pnl: numeric("pnl", { precision: 14, scale: 2 }).notNull().default("0"),
   strategy: varchar("strategy", { length: 32 }).notNull(),
+  orderId: varchar("order_id", { length: 64 }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

@@ -34,8 +34,11 @@ const SCHEMA_STATEMENTS = [
     amount NUMERIC(14, 2) NOT NULL,
     pnl NUMERIC(14, 2) NOT NULL DEFAULT '0',
     strategy VARCHAR(32) NOT NULL,
+    order_id VARCHAR(64),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  // Миграция для баз, созданных более ранней версией схемы.
+  `ALTER TABLE trades ADD COLUMN IF NOT EXISTS order_id VARCHAR(64)`,
 ] as const;
 
 let schemaPromise: Promise<void> | null = null;
