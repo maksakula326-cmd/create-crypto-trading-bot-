@@ -78,6 +78,7 @@ jobs:
 
       - name: Ensure keystore exists
         run: |
+          mkdir -p android/keystore
           if [ ! -f android/keystore/pulse-bot.keystore ]; then
             keytool -genkeypair -v \
               -keystore android/keystore/pulse-bot.keystore \
