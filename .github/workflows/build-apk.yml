@@ -1,0 +1,89 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - arena/3070f126-create-crypto-trading-bot
+    paths:
+      - "android/**"
+      - "android-app/**"
+      - "pulse-web/**"
+      - ".github/workflows/build-apk.yml"
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # Пароль самоподписанного keystore (android/keystore/pulse-bot.keystore).
+  # Нужен, чтобы новые сборки можно было ставить поверх старых без удаления.
+  KEYSTORE_PASSWORD: pulsebot2026
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: android-app/package-lock.json
+
+      - name: Build web interface
+        working-directory: android-app
+        run: |
+          npm ci
+          npm run build:android
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Ensure keystore exists
+        run: |
+          if [ ! -f android/keystore/pulse-bot.keystore ]; then
+            keytool -genkeypair -v \
+              -keystore android/keystore/pulse-bot.keystore \
+              -alias pulse-bot \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KEYSTORE_PASSWORD" \
+              -keypass "$KEYSTORE_PASSWORD" \
+              -dname "CN=PULSE Bot, O=PULSE, C=KZ"
+          fi
+
+      - name: Build release APK
+        working-directory: android
+        run: ./gradlew assembleRelease --no-daemon
+        env:
+          PULSE_KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
+
+      - name: Collect outputs
+        run: |
+          mkdir -p output
+          cp android/app/build/outputs/apk/release/app-release.apk output/PULSE-bot-1.0.0.apk
+          cp android/keystore/pulse-bot.keystore output/pulse-bot.keystore
+
+      - name: Upload APK and keystore
+        uses: actions/upload-artifact@v4
+        with:
+          name: pulse-bot-apk
+          path: output/
+          if-no-files-found: error

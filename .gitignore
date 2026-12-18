@@ -1,0 +1,17 @@
+# Node
+node_modules/
+dist/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+
+# Собранный веб-интерфейс (генерируется командой npm run build:android)
+android/app/src/main/assets/web/
+
+# OS
+.DS_Store
