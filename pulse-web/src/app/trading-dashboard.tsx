@@ -31,7 +31,14 @@ type Settings = {
   tradeSide: string;
   watchlist: string[];
   hasApiKey: boolean;
-  positionSide: string | null;
+  gridMode: string;
+};
+
+type PositionInfo = {
+  side: string;
+  quantity: number;
+  entryPrice: number;
+  unrealizedPnl: number;
 };
 
 type DashboardData = {
@@ -39,6 +46,7 @@ type DashboardData = {
   market: MarketSnapshot;
   markets: MarketSnapshot[];
   trades: TradeRecord[];
+  positions: PositionInfo[];
   summary: {
     equity: number;
     realizedPnl: number;
@@ -57,6 +65,7 @@ type ConfigDraft = {
   budget: number;
   mode?: string;
   tradeSide?: string;
+  gridMode?: string;
   watchlist?: string[];
   watchlistText?: string;
   apiKey?: string;
@@ -314,6 +323,7 @@ export default function TradingDashboard() {
         tradeSide: payload.settings.tradeSide,
         watchlist: payload.settings.watchlist,
         watchlistText: payload.settings.watchlist.join(", "),
+        gridMode: payload.settings.gridMode,
       });
       setLastUpdated(new Date());
       setNotice((current) => (current?.kind === "error" ? null : current));
@@ -351,7 +361,9 @@ export default function TradingDashboard() {
 
   const strategy = strategies.find((item) => item.value === (config?.strategy ?? data?.settings.strategy)) ?? strategies[0];
   const risk = riskProfiles.find((item) => item.value === (config?.riskProfile ?? data?.settings.riskProfile)) ?? riskProfiles[1];
-  const positionValue = data ? data.settings.positionQuantity * data.market.price : 0;
+  const positionValue = data
+    ? data.positions.reduce((sum, position) => sum + position.quantity * data.market.price, 0)
+    : 0;
   const currentPair = config?.pair ?? data?.settings.pair ?? "BTC/USDT";
   const isRunning = data?.settings.status === "running";
   const isLive = (config?.mode ?? data?.settings.mode ?? "paper") === "live";
@@ -369,6 +381,7 @@ export default function TradingDashboard() {
       budget: config?.budget ?? data?.settings.budget ?? 2500,
       mode: config?.mode ?? data?.settings.mode ?? "paper",
       tradeSide: config?.tradeSide ?? data?.settings.tradeSide ?? "long",
+      gridMode: config?.gridMode ?? data?.settings.gridMode ?? "pyramid",
       watchlist,
       watchlistText: config?.watchlistText ?? watchlist.join(", "),
     };
@@ -394,6 +407,7 @@ export default function TradingDashboard() {
         budget: draft.budget,
         mode: draft.mode ?? data?.settings.mode ?? "paper",
         tradeSide: draft.tradeSide ?? data?.settings.tradeSide ?? "long",
+        gridMode: draft.gridMode ?? data?.settings.gridMode ?? "pyramid",
         watchlist: (draft.watchlistText !== undefined
           ? draft.watchlistText.split(",").map((item) => item.trim().toUpperCase()).filter(Boolean)
           : draft.watchlist ?? data?.settings.watchlist ?? pairs),
@@ -685,13 +699,13 @@ export default function TradingDashboard() {
               </button>
               <div className="bot-disclaimer"><Icon name="shield" size={14} /><span>{isLive ? "Реальная торговля. Используйте API-ключ только для торговли, без права вывода средств." : "Только симуляция. Реальные средства не используются."}</span></div>
 
-              {data && data.settings.positionQuantity > 0 && (
-                <div className="open-position-card">
-                  <div className="position-copy"><span>ОТКРЫТАЯ ПОЗИЦИЯ · {data.settings.positionSide === "short" ? "ШОРТ" : "ЛОНГ"} · {data.settings.pair}</span><strong>{formatQuantity(data.settings.positionQuantity)} <small>{data.settings.pair.split("/")[0]}</small></strong></div>
-                  <div className="position-value"><span>Нереализованный P&amp;L</span><strong className={data.summary.unrealizedPnl >= 0 ? "text-up" : "text-down"}>{formatMoney(data.summary.unrealizedPnl)}</strong></div>
+              {data && data.positions.map((position) => (
+                <div className="open-position-card" key={position.side}>
+                  <div className="position-copy"><span>ОТКРЫТАЯ ПОЗИЦИЯ · {position.side === "short" ? "ШОРТ" : "ЛОНГ"} · {data.settings.pair}</span><strong>{formatQuantity(position.quantity)} <small>{data.settings.pair.split("/")[0]}</small></strong></div>
+                  <div className="position-value"><span>Нереализованный P&amp;L</span><strong className={position.unrealizedPnl >= 0 ? "text-up" : "text-down"}>{formatMoney(position.unrealizedPnl)}</strong></div>
                   <button type="button" className="close-position-button" disabled={busy === "close"} onClick={() => void closePosition()}>{busy === "close" ? "Закрываем…" : "Закрыть"}</button>
                 </div>
-              )}
+              ))}
             </section>
           </div>
 
@@ -772,6 +786,23 @@ export default function TradingDashboard() {
                   <span>Бот будет открывать <strong>реальные ордера</strong> на вашем счёте Bybit. Создайте ключ API <strong>только для торговли</strong>, без права вывода средств.</span>
                 </div>
               )}
+
+              <label className="field-label" htmlFor="grid-select">Вход в рынок</label>
+              <div className="select-wrap">
+                <select
+                  id="grid-select"
+                  value={config?.gridMode ?? data?.settings.gridMode ?? "pyramid"}
+                  onChange={(event) => setConfig({ ...baseDraft(), gridMode: event.target.value })}
+                >
+                  <option value="pyramid">Пирамида 5+5 · сетка уровней</option>
+                  <option value="single">Одна сделка по сигналу</option>
+                </select>
+                <Icon name="chevron" size={15} />
+              </div>
+              <p className="field-hint">
+                Пирамида: до 5 лимитных уровней в каждую сторону, общий TP/SL на позицию,
+                после цели уровни выставляются заново. Шаг сетки зависит от профиля риска.
+              </p>
 
               <label className="field-label" htmlFor="api-key-input">API-ключ Bybit</label>
               <input

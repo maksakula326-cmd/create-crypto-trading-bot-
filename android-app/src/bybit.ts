@@ -46,6 +46,7 @@ export type BybitClosedTrade = {
   exit: number;
   pnl: number;
   createdAt: string;
+  createdTimeMs: number;
 };
 
 type JsonObject = Record<string, any>;
@@ -294,26 +295,144 @@ export async function getBalance(
   return { equity, usdt: Number.isFinite(usdt) ? usdt : equity };
 }
 
-export async function getPosition(
+/**
+ * Позиции обеих сторон (режим хедж): в one-way Bybit возвращает одну запись,
+ * в BothSide — отдельно лонг и шорт.
+ */
+export async function getPositions(
   http: Http,
   creds: BybitCreds,
   symbol: string,
-): Promise<BybitPosition> {
+): Promise<{ long: BybitPosition | null; short: BybitPosition | null }> {
   const result = await call(http, creds, "GET", "/v5/position/list", {
     category: "linear",
     symbol,
   });
-  const position = (result.list as JsonObject[] | undefined)?.[0];
-  const size = Number(position?.size ?? 0);
-  const side =
-    size > 0 ? ((position?.side === "Buy" ? "long" : "short") as "long" | "short") : null;
-  return {
-    size,
-    side,
-    entry: Number(position?.avgPrice ?? 0) || 0,
-    leverage: Number(position?.leverage ?? 0) || 0,
-    unrealizedPnl: Number(position?.unrealisedPnl ?? 0) || 0,
+  const rows = (result.list as JsonObject[] | undefined) ?? [];
+
+  const pick = (orderSide: "Buy" | "Sell"): BybitPosition | null => {
+    const row = rows.find((item) => item.side === orderSide);
+    const size = Number(row?.size ?? 0);
+    if (!row || !Number.isFinite(size) || size <= 0) return null;
+    return {
+      size,
+      side: orderSide === "Buy" ? "long" : "short",
+      entry: Number(row.avgPrice) || 0,
+      leverage: Number(row.leverage) || 0,
+      unrealizedPnl: Number(row.unrealisedPnl) || 0,
+    };
   };
+
+  return { long: pick("Buy"), short: pick("Sell") };
+}
+
+/** Переключение аккаунта в режим хедж (BothSide) — нужно для пирамиды 5+5. */
+export async function switchToHedgeMode(
+  http: Http,
+  creds: BybitCreds,
+): Promise<void> {
+  try {
+    await call(http, creds, "POST", "/v5/account/switch-position-mode", undefined, {
+      positionMode: "BothSide",
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (!message.toLowerCase().includes("not modified")) throw error;
+  }
+}
+
+export type PendingLimit = {
+  orderId: string;
+  side: "long" | "short";
+  price: number;
+  qty: number;
+};
+
+/** Открытые лимитные ордера символа (слои пирамиды; reduceOnly-закрытия не считаем). */
+export async function getPendingLimits(
+  http: Http,
+  creds: BybitCreds,
+  symbol: string,
+): Promise<PendingLimit[]> {
+  const result = await call(http, creds, "GET", "/v5/order/realtime", {
+    category: "linear",
+    symbol,
+    orderType: "Limit",
+    limit: 50,
+  });
+  const rows = (result.list as JsonObject[] | undefined) ?? [];
+  return rows
+    .filter((row) => !row.reduceOnly)
+    .map((row) => ({
+      orderId: String(row.orderId ?? ""),
+      side: row.side === "Buy" ? ("long" as const) : ("short" as const),
+      price: Number(row.price) || 0,
+      qty: Number(row.qty) || 0,
+    }))
+    .filter((order) => order.orderId && order.price > 0 && order.qty > 0);
+}
+
+export async function placeLimitOrder(
+  http: Http,
+  creds: BybitCreds,
+  order: {
+    symbol: string;
+    direction: "long" | "short";
+    price: number;
+    qty: number;
+    positionIdx?: number;
+  },
+): Promise<void> {
+  await call(http, creds, "POST", "/v5/order/create", undefined, {
+    category: "linear",
+    symbol: order.symbol,
+    side: order.direction === "long" ? "Buy" : "Sell",
+    orderType: "Limit",
+    price: String(order.price),
+    qty: String(order.qty),
+    timeInForce: "GTC",
+    ...(order.positionIdx !== undefined ? { positionIdx: order.positionIdx } : {}),
+  });
+}
+
+/** Отменяет лимитные ордера символа (слои пирамиды); TP/SL позиций не трогает. */
+export async function cancelAllPending(
+  http: Http,
+  creds: BybitCreds,
+  symbol: string,
+): Promise<void> {
+  try {
+    await call(http, creds, "POST", "/v5/order/cancel-all", undefined, {
+      category: "linear",
+      symbol,
+      orderFilter: "Order",
+    });
+  } catch {
+    // Открытых ордеров и так нет.
+  }
+}
+
+/** TP/SL на уровне позиции (переживает частичные исполнения слоёв). */
+export async function setPositionTradingStop(
+  http: Http,
+  creds: BybitCreds,
+  order: {
+    symbol: string;
+    side: "long" | "short";
+    takeProfit: number;
+    stopLoss: number;
+    positionIdx?: number;
+  },
+): Promise<void> {
+  await call(http, creds, "POST", "/v5/position/trading-stop", undefined, {
+    category: "linear",
+    symbol: order.symbol,
+    takeProfit: String(order.takeProfit),
+    stopLoss: String(order.stopLoss),
+    tpTriggerBy: "MarkPrice",
+    slTriggerBy: "MarkPrice",
+    positionIdx: order.positionIdx ?? 0,
+  });
 }
 
 export async function getPositionMode(
@@ -324,18 +443,7 @@ export async function getPositionMode(
   return result.positionMode === "BothSide" ? "hedge" : "one-way";
 }
 
-export async function getLatestClosedTrade(
-  http: Http,
-  creds: BybitCreds,
-  symbol: string,
-): Promise<BybitClosedTrade | null> {
-  const result = await call(http, creds, "GET", "/v5/position/closed-pnl", {
-    category: "linear",
-    symbol,
-    limit: 1,
-  });
-  const row = (result.list as JsonObject[] | undefined)?.[0];
-  if (!row) return null;
+function parseClosedRow(row: JsonObject): BybitClosedTrade {
   const createdAt = Number(row.createdTime);
   return {
     side: row.side === "Buy" ? "long" : "short",
@@ -346,7 +454,32 @@ export async function getLatestClosedTrade(
     createdAt: Number.isFinite(createdAt)
       ? new Date(createdAt).toISOString()
       : new Date().toISOString(),
+    createdTimeMs: Number.isFinite(createdAt) ? createdAt : Date.now(),
   };
+}
+
+export async function getClosedTrades(
+  http: Http,
+  creds: BybitCreds,
+  symbol: string,
+  limit = 10,
+): Promise<BybitClosedTrade[]> {
+  const result = await call(http, creds, "GET", "/v5/position/closed-pnl", {
+    category: "linear",
+    symbol,
+    limit,
+  });
+  const rows = (result.list as JsonObject[] | undefined) ?? [];
+  return rows.map(parseClosedRow);
+}
+
+export async function getLatestClosedTrade(
+  http: Http,
+  creds: BybitCreds,
+  symbol: string,
+): Promise<BybitClosedTrade | null> {
+  const rows = await getClosedTrades(http, creds, symbol, 1);
+  return rows[0] ?? null;
 }
 
 /** Проверка ключей: баланс + режим позиций. Вызывается при включении live-режима. */

@@ -9,7 +9,10 @@
  *    Next.js-проекте, рыночные данные — Binance (общий модуль market.ts);
  *  - режим live: реальная торговля на Bybit (API v5) — котировки, позиции,
  *    ордера и TP/SL; состояние синхронизируется с биржей, ключи API хранятся
- *    только в localStorage устройства.
+ *    только в localStorage устройства;
+ *  - вход в live-режиме: «пирамида 5+5» (сетка лимитных уровней в каждую
+ *    сторону, общий TP/SL на позицию, пополнение после достижения цели) или
+ *    «одна сделка» (как в v1.1).
  */
 
 import {
@@ -30,6 +33,12 @@ type OpenTrade = {
   openedAt: string;
 };
 
+type SideTrades = { long: OpenTrade | null; short: OpenTrade | null };
+
+type LadderAnchor = { price: number; at: string };
+
+type AppliedStop = { entry: number; tp: number; sl: number };
+
 type PersistedSettings = {
   status: string;
   pair: string;
@@ -45,7 +54,7 @@ type PersistedSettings = {
   winningTrades: number;
   lastTradeAt: string | null;
   updatedAt: string;
-  // v1.1 — live-режим Bybit
+  // Live-режим Bybit
   mode: "paper" | "live";
   tradeSide: "long" | "short" | "both";
   watchlist: string[];
@@ -53,7 +62,10 @@ type PersistedSettings = {
   apiSecret: string;
   positionMode: "one-way" | "hedge";
   liveActivated: boolean;
-  openTrade: OpenTrade | null;
+  gridMode: "pyramid" | "single";
+  openTrades: SideTrades;
+  ladderAnchor: LadderAnchor | null;
+  appliedStops: Record<string, AppliedStop>;
 };
 
 type PersistedTrade = {
@@ -72,10 +84,16 @@ type BotRequestBody = Record<string, unknown>;
 
 type LocalResponse = { status?: number; body: unknown };
 
+type LivePosition = NonNullable<
+  Awaited<ReturnType<typeof bybit.getPositions>>["long"]
+>;
+
 const SETTINGS_KEY = "pulse.bot.settings";
 const TRADES_KEY = "pulse.bot.trades";
 const MAX_STORED_TRADES = 500;
 const DEFAULT_WATCHLIST = ["XAU/USDT", "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"];
+const GRID_LEVELS = 5;
+const COOLDOWN_MS = 20_000;
 
 const strategies = ["momentum", "mean_reversion", "breakout"] as const;
 const riskProfiles = ["conservative", "balanced", "aggressive"] as const;
@@ -110,7 +128,10 @@ function defaultSettings(): PersistedSettings {
     apiSecret: "",
     positionMode: "one-way",
     liveActivated: false,
-    openTrade: null,
+    gridMode: "pyramid",
+    openTrades: { long: null, short: null },
+    ladderAnchor: null,
+    appliedStops: {},
   };
 }
 
@@ -133,8 +154,23 @@ function writeStorage(key: string, value: unknown): void {
 }
 
 function loadSettings(): PersistedSettings {
-  const stored = readStorage<Partial<PersistedSettings> | null>(SETTINGS_KEY, null);
-  return { ...defaultSettings(), ...(stored ?? {}) };
+  const stored = readStorage<
+    (Partial<PersistedSettings> & { openTrade?: OpenTrade | null }) | null
+  >(SETTINGS_KEY, null);
+  const merged: PersistedSettings = { ...defaultSettings(), ...(stored ?? {}) };
+
+  // Миграция с v1.1: одна позиция → записи по сторонам.
+  if (!stored?.openTrades && stored?.openTrade) {
+    const legacy = stored.openTrade;
+    merged.openTrades =
+      legacy.direction === "short"
+        ? { long: null, short: legacy }
+        : { long: legacy, short: null };
+  }
+  delete (merged as Partial<PersistedSettings> & { openTrade?: unknown }).openTrade;
+  if (!merged.openTrades) merged.openTrades = { long: null, short: null };
+  if (!merged.appliedStops) merged.appliedStops = {};
+  return merged;
 }
 
 function saveSettings(settings: PersistedSettings): void {
@@ -160,6 +196,10 @@ function pushTrade(trade: Omit<PersistedTrade, "id">): void {
 /** Как money() в оригинале: округление до копеек, но храним числом. */
 function money(value: number): number {
   return Number(value.toFixed(2));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function credsOf(settings: PersistedSettings): bybit.BybitCreds | null {
@@ -205,6 +245,39 @@ function resolvePair(settings: PersistedSettings): string {
 function resolveRange(searchParams: URLSearchParams): ChartRange {
   const requested = searchParams.get("range") as ChartRange | null;
   return requested && supportedRanges.includes(requested) ? requested : "1D";
+}
+
+function thresholdsFor(settings: PersistedSettings) {
+  const base =
+    riskThresholds[settings.riskProfile as keyof typeof riskThresholds] ?? riskThresholds.balanced;
+  const strategyTarget =
+    settings.strategy === "mean_reversion" ? 0.72 : settings.strategy === "breakout" ? 1.3 : 1;
+  return {
+    takeProfit: base.takeProfit * strategyTarget,
+    stopLoss: base.stopLoss * (settings.strategy === "mean_reversion" ? 0.8 : 1),
+  };
+}
+
+/** Шаг сетки пирамиды (доля цены) — зависит от профиля риска. */
+function gridStepFor(settings: PersistedSettings): number {
+  if (settings.riskProfile === "conservative") return 0.005;
+  if (settings.riskProfile === "aggressive") return 0.0025;
+  return 0.0035;
+}
+
+function sidesFor(settings: PersistedSettings): Array<"long" | "short"> {
+  if (settings.tradeSide === "long") return ["long"];
+  if (settings.tradeSide === "short") return ["short"];
+  return ["long", "short"];
+}
+
+function toPositionPayload(position: LivePosition) {
+  return {
+    side: position.side ?? "long",
+    quantity: position.size,
+    entryPrice: position.entry,
+    unrealizedPnl: position.unrealizedPnl,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -260,11 +333,15 @@ async function handleDashboard(searchParams: URLSearchParams): Promise<LocalResp
         tradeSide: settings.tradeSide,
         watchlist: settings.watchlist,
         hasApiKey: Boolean(settings.apiKey),
-        positionSide: quantity > 0 ? "long" : null,
+        gridMode: settings.gridMode,
       },
       market,
       markets,
       trades: recentTrades,
+      positions:
+        quantity > 0
+          ? [{ side: "long", quantity, entryPrice, unrealizedPnl }]
+          : [],
       summary: {
         equity,
         realizedPnl,
@@ -280,8 +357,106 @@ async function handleDashboard(searchParams: URLSearchParams): Promise<LocalResp
 }
 
 /* ------------------------------------------------------------------ */
-/* Live: сводка по данным Bybit                                         */
+/* Live: синхронизация позиций с биржей                                */
 /* ------------------------------------------------------------------ */
+
+async function fetchClosedMatch(
+  creds: bybit.BybitCreds,
+  symbol: string,
+  side: "long" | "short",
+  sinceMs: number,
+): Promise<bybit.BybitClosedTrade | null> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const rows = await bybit
+      .getClosedTrades(httpRequest, creds, symbol, 10)
+      .catch(() => [] as bybit.BybitClosedTrade[]);
+    const match = rows.find(
+      (row) => row.side === side && row.createdTimeMs >= sinceMs - 120_000,
+    );
+    if (match) return match;
+    if (attempt < 2) await sleep(600);
+  }
+  return null;
+}
+
+function recordSideClose(
+  settings: PersistedSettings,
+  pair: string,
+  side: "long" | "short",
+  openTrade: OpenTrade,
+  closed: bybit.BybitClosedTrade | null,
+): { pnl: number; exitPrice: number; qty: number; createdAt: string } {
+  const pnl = closed?.pnl ?? 0;
+  const exitPrice = closed?.exit || openTrade.entry;
+  const qty = closed?.qty || openTrade.qty;
+  const createdAt = closed?.createdAt ?? new Date().toISOString();
+
+  settings.realizedPnl = money(settings.realizedPnl + pnl);
+  settings.totalTrades += 1;
+  settings.winningTrades += pnl > 0 ? 1 : 0;
+  settings.lastTradeAt = createdAt;
+  settings.openTrades[side] = null;
+  delete settings.appliedStops[side];
+  settings.updatedAt = createdAt;
+  saveSettings(settings);
+  pushTrade({
+    side: side === "long" ? "SELL" : "BUY",
+    pair,
+    price: exitPrice,
+    quantity: qty,
+    amount: money(qty * exitPrice),
+    pnl: money(pnl),
+    strategy: settings.strategy,
+    createdAt,
+  });
+  return { pnl, exitPrice, qty, createdAt };
+}
+
+/**
+ * Сверка локальных записей с биржей: закрытия (TP/SL, ручные), новые
+ * позиции (открыты вне приложения) и добавленные слои пирамиды.
+ */
+async function syncLivePositions(
+  settings: PersistedSettings,
+  creds: bybit.BybitCreds,
+  pair: string,
+  symbol: string,
+): Promise<{ long: LivePosition | null; short: LivePosition | null }> {
+  const positions = await bybit.getPositions(httpRequest, creds, symbol);
+
+  for (const side of ["long", "short"] as const) {
+    const openTrade = settings.openTrades[side];
+    const position = positions[side];
+
+    if (openTrade && !position) {
+      const closed = await fetchClosedMatch(creds, symbol, side, Date.parse(openTrade.openedAt));
+      recordSideClose(settings, pair, side, openTrade, closed);
+    } else if (!openTrade && position) {
+      settings.openTrades[side] = {
+        symbol,
+        direction: side,
+        qty: position.size,
+        entry: position.entry,
+        openedAt: new Date().toISOString(),
+      };
+      settings.updatedAt = new Date().toISOString();
+      saveSettings(settings);
+    } else if (openTrade && position) {
+      // Слой пирамиды дозаполнился — обновляем локальную запись.
+      if (
+        Math.abs(openTrade.qty - position.size) > 1e-12 ||
+        Math.abs(openTrade.entry - position.entry) > 1e-12
+      ) {
+        openTrade.qty = position.size;
+        openTrade.entry = position.entry;
+        settings.updatedAt = new Date().toISOString();
+        saveSettings(settings);
+      }
+    }
+  }
+
+  return positions;
+}
 
 async function handleLiveDashboard(
   settings: PersistedSettings,
@@ -292,56 +467,20 @@ async function handleLiveDashboard(
   const range = resolveRange(searchParams);
   const symbol = bybit.bybitSymbol(pair);
 
-  const [market, markets, position, balance] = await Promise.all([
+  const [positions, market, markets, balance] = await Promise.all([
+    syncLivePositions(settings, creds, pair, symbol),
     bybit.getSnapshot(httpRequest, pair, range),
     bybit.getBoard(httpRequest, settings.watchlist),
-    bybit.getPosition(httpRequest, creds, symbol),
     bybit.getBalance(httpRequest, creds),
   ]);
 
-  // Синхронизация: позиция могла закрыться на бирже (TP/SL) или в приложении Bybit.
-  const openTrade = settings.openTrade;
-  if (openTrade && position.size <= 0) {
-    const closed = await fetchClosedWithRetry(creds, symbol);
-    const pnl = closed?.pnl ?? 0;
-    const exitPrice = closed?.exit || openTrade.entry;
-    const qty = closed?.qty || openTrade.qty;
-    const createdAt = closed?.createdAt ?? new Date().toISOString();
-
-    settings.realizedPnl = money(settings.realizedPnl + pnl);
-    settings.totalTrades += 1;
-    settings.winningTrades += pnl > 0 ? 1 : 0;
-    settings.lastTradeAt = createdAt;
-    settings.openTrade = null;
-    settings.updatedAt = createdAt;
-    saveSettings(settings);
-    pushTrade({
-      side: openTrade.direction === "short" ? "BUY" : "SELL",
-      pair,
-      price: exitPrice,
-      quantity: qty,
-      amount: money(qty * exitPrice),
-      pnl: money(pnl),
-      strategy: settings.strategy,
-      createdAt,
-    });
-  } else if (!settings.openTrade && position.size > 0) {
-    // Позиция есть, но не записана локально (например, открыта в Bybit вручную).
-    settings.openTrade = {
-      symbol,
-      direction: position.side ?? "long",
-      qty: position.size,
-      entry: position.entry,
-      openedAt: new Date().toISOString(),
-    };
-    settings.updatedAt = new Date().toISOString();
-    saveSettings(settings);
-  }
-
   const recentTrades = loadTrades().slice(0, 12);
-  const quantity = position.size;
+  const positionList = [positions.long, positions.short].filter(
+    (item): item is LivePosition => item !== null,
+  );
+  const unrealizedPnl = positionList.reduce((sum, item) => sum + item.unrealizedPnl, 0);
   const equity = balance.equity;
-  const unrealizedPnl = position.unrealizedPnl;
+  const first = positionList[0];
 
   return {
     body: {
@@ -353,18 +492,19 @@ async function handleLiveDashboard(
         budget: settings.budget,
         capital: settings.capital,
         availableBalance: equity,
-        positionQuantity: quantity,
-        entryPrice: position.entry || 0,
+        positionQuantity: first?.size ?? 0,
+        entryPrice: first?.entry ?? 0,
         lastTradeAt: settings.lastTradeAt,
         mode: settings.mode,
         tradeSide: settings.tradeSide,
         watchlist: settings.watchlist,
         hasApiKey: Boolean(settings.apiKey),
-        positionSide: quantity > 0 ? position.side ?? "long" : null,
+        gridMode: settings.gridMode,
       },
       market,
       markets,
       trades: recentTrades,
+      positions: positionList.map(toPositionPayload),
       summary: {
         equity,
         realizedPnl: settings.realizedPnl,
@@ -377,20 +517,6 @@ async function handleLiveDashboard(
       },
     },
   };
-}
-
-async function fetchClosedWithRetry(
-  creds: bybit.BybitCreds,
-  symbol: string,
-): Promise<bybit.BybitClosedTrade | null> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const closed = await bybit
-      .getLatestClosedTrade(httpRequest, creds, symbol)
-      .catch(() => null);
-    if (closed) return closed;
-    await new Promise((resolve) => setTimeout(resolve, 600));
-  }
-  return null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -410,9 +536,29 @@ async function handleBot(payload: BotRequestBody): Promise<LocalResponse> {
       try {
         const verified = await bybit.verifyKeys(httpRequest, creds);
         settings.positionMode = verified.positionMode;
+        if (settings.gridMode === "pyramid" && verified.positionMode !== "hedge") {
+          await bybit.switchToHedgeMode(httpRequest, creds);
+          settings.positionMode = await bybit.getPositionMode(httpRequest, creds);
+          if (settings.positionMode !== "hedge") {
+            return errorBody(
+              "Не удалось включить режим хедж: закройте открытые позиции и ордера на других символах Bybit",
+              400,
+            );
+          }
+        }
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Ошибка проверки ключа";
+        const message = error instanceof Error ? error.message : "проверка не пройдена";
         return errorBody(`Bybit: ${message}`, 400);
+      }
+    }
+    // Пирамида: при остановке снимаем сетку с биржи (позиции остаются под TP/SL).
+    if (action === "stop" && settings.mode === "live" && settings.gridMode === "pyramid") {
+      const creds = credsOf(settings);
+      if (creds) {
+        const symbol = bybit.bybitSymbol(resolvePair(settings));
+        await bybit.cancelAllPending(httpRequest, creds, symbol);
+        settings.ladderAnchor = null;
+        settings.appliedStops = {};
       }
     }
     settings.status = action === "start" ? "running" : "stopped";
@@ -431,6 +577,7 @@ async function handleBot(payload: BotRequestBody): Promise<LocalResponse> {
   let nextPositionMode = settings.positionMode;
   let nextCapital: number | null = null;
   let nextWatchlist = settings.watchlist;
+  let nextGridMode = settings.gridMode;
 
   // Ключи API (сохраняются сразу; проверка — при включении live-режима).
   if (payload.apiKey !== undefined) {
@@ -472,6 +619,34 @@ async function handleBot(payload: BotRequestBody): Promise<LocalResponse> {
     }
   }
 
+  if (payload.gridMode !== undefined) {
+    if (payload.gridMode !== "pyramid" && payload.gridMode !== "single") {
+      return errorBody("Неизвестный режим входа", 400);
+    }
+    nextGridMode = payload.gridMode;
+    if (nextGridMode === "pyramid" && (nextMode === "live" || settings.mode === "live")) {
+      // Пирамиде нужен режим хедж — пробуем включить сразу ради понятной ошибки.
+      const creds = nextApiKey && nextApiSecret ? { apiKey: nextApiKey, apiSecret: nextApiSecret } : null;
+      if (creds) {
+        try {
+          if (nextPositionMode !== "hedge") {
+            await bybit.switchToHedgeMode(httpRequest, creds);
+            nextPositionMode = await bybit.getPositionMode(httpRequest, creds);
+          }
+          if (nextPositionMode !== "hedge") {
+            return errorBody(
+              "Не удалось включить режим хедж: закройте позиции и ордера на других символах Bybit",
+              400,
+            );
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "ошибка";
+          return errorBody(`Bybit: ${message}`, 400);
+        }
+      }
+    }
+  }
+
   if (payload.tradeSide !== undefined) {
     if (
       payload.tradeSide !== "long" &&
@@ -503,7 +678,10 @@ async function handleBot(payload: BotRequestBody): Promise<LocalResponse> {
         400,
       );
     }
-    const hasOpenPosition = settings.positionQuantity > 0 || settings.openTrade !== null;
+    const hasOpenPosition =
+      settings.positionQuantity > 0 ||
+      settings.openTrades.long !== null ||
+      settings.openTrades.short !== null;
     if (hasOpenPosition && pair !== settings.pair) {
       return errorBody("Закройте открытую позицию перед сменой пары", 409);
     }
@@ -551,6 +729,7 @@ async function handleBot(payload: BotRequestBody): Promise<LocalResponse> {
   settings.apiSecret = nextApiSecret;
   settings.positionMode = nextPositionMode;
   settings.watchlist = nextWatchlist;
+  settings.gridMode = nextGridMode;
   if (nextCapital !== null) {
     settings.capital = nextCapital;
     settings.liveActivated = true;
@@ -581,19 +760,22 @@ async function handleTick(payload: BotRequestBody): Promise<LocalResponse> {
     }
   }
 
+  return handlePaperTick(settings, action);
+}
+
+/* ---------------------- Paper (оригинальная логика) ---------------- */
+
+async function handlePaperTick(
+  settings: PersistedSettings,
+  action: unknown,
+): Promise<LocalResponse> {
   const pair: TradingPair = isSupportedPair(settings.pair) ? settings.pair : "BTC/USDT";
   const market = await getMarketSnapshot(pair, "1D");
   const now = new Date();
   const quantity = settings.positionQuantity;
   const entryPrice = settings.entryPrice;
   const availableBalance = settings.availableBalance;
-  const thresholds =
-    riskThresholds[settings.riskProfile as keyof typeof riskThresholds] ?? riskThresholds.balanced;
-  const strategyTarget =
-    settings.strategy === "mean_reversion" ? 0.72 : settings.strategy === "breakout" ? 1.3 : 1;
-  const takeProfit = thresholds.takeProfit * strategyTarget;
-  const stopLoss =
-    thresholds.stopLoss * (settings.strategy === "mean_reversion" ? 0.8 : 1);
+  const { takeProfit, stopLoss } = thresholdsFor(settings);
 
   if (action !== "close" && settings.status !== "running") {
     return {
@@ -652,10 +834,9 @@ async function handleTick(payload: BotRequestBody): Promise<LocalResponse> {
     return { body: { ok: true, trade: null, marketPrice: market.price, reason: "holding" } };
   }
 
-  const cooldownMs = 20_000;
   if (
     settings.lastTradeAt &&
-    now.getTime() - new Date(settings.lastTradeAt).getTime() < cooldownMs
+    now.getTime() - new Date(settings.lastTradeAt).getTime() < COOLDOWN_MS
   ) {
     return { body: { ok: true, trade: null, marketPrice: market.price, reason: "cooldown" } };
   }
@@ -704,113 +885,7 @@ async function handleTick(payload: BotRequestBody): Promise<LocalResponse> {
   };
 }
 
-/* ------------------------------------------------------------------ */
-/* Live: реальные ордера на Bybit                                       */
-/* ------------------------------------------------------------------ */
-
-function thresholdsFor(settings: PersistedSettings) {
-  const base =
-    riskThresholds[settings.riskProfile as keyof typeof riskThresholds] ?? riskThresholds.balanced;
-  const strategyTarget =
-    settings.strategy === "mean_reversion" ? 0.72 : settings.strategy === "breakout" ? 1.3 : 1;
-  return {
-    takeProfit: base.takeProfit * strategyTarget,
-    stopLoss: base.stopLoss * (settings.strategy === "mean_reversion" ? 0.8 : 1),
-  };
-}
-
-/**
- * Фильтр входа: по последним свечам определяем направление и решаем,
- * стоит ли открывать сделку (защита от халатного частого входа в live-режиме).
- */
-async function entrySignal(
-  settings: PersistedSettings,
-  symbol: string,
-): Promise<"long" | "short" | null> {
-  const closes = await bybit.getKlines(httpRequest, symbol, "1D").catch(() => [] as number[]);
-  if (closes.length < 4) return null;
-  const last = closes[closes.length - 1];
-  const reference = closes[Math.max(0, closes.length - 7)];
-  const momentum = reference > 0 ? (last - reference) / reference : 0;
-
-  let direction: "long" | "short";
-  if (settings.strategy === "breakout") {
-    if (Math.abs(momentum) < 0.0015) return null;
-    direction = momentum > 0 ? "long" : "short";
-  } else if (settings.strategy === "mean_reversion") {
-    direction = momentum < 0 ? "long" : "short";
-  } else {
-    direction = momentum >= 0 ? "long" : "short";
-  }
-
-  if (settings.tradeSide === "long") return direction === "long" ? "long" : null;
-  if (settings.tradeSide === "short") return direction === "short" ? "short" : null;
-  return direction;
-}
-
-async function recordLiveClose(
-  settings: PersistedSettings,
-  creds: bybit.BybitCreds,
-  pair: string,
-  symbol: string,
-  position: bybit.BybitPosition,
-  marketPrice: number,
-  reason: string,
-): Promise<LocalResponse> {
-  const instrument = await bybit.getInstrument(httpRequest, symbol);
-  const qty = bybit.roundQty(position.size, instrument.qtyStep);
-  if (qty <= 0) {
-    return { body: { ok: true, trade: null, marketPrice, reason: "no-position" } };
-  }
-
-  const direction = position.side ?? "long";
-  await bybit.closePositionOrder(httpRequest, creds, {
-    symbol,
-    qty,
-    side: direction,
-    positionIdx: bybit.positionIdxFor(settings.positionMode, direction),
-  });
-
-  const closed = await fetchClosedWithRetry(creds, symbol);
-  const pnl = closed?.pnl ?? position.unrealizedPnl ?? 0;
-  const exitPrice = closed?.exit || marketPrice;
-  const createdAt = closed?.createdAt ?? new Date().toISOString();
-
-  settings.realizedPnl = money(settings.realizedPnl + pnl);
-  settings.totalTrades += 1;
-  settings.winningTrades += pnl > 0 ? 1 : 0;
-  settings.lastTradeAt = createdAt;
-  settings.openTrade = null;
-  settings.updatedAt = createdAt;
-  saveSettings(settings);
-  pushTrade({
-    side: direction === "long" ? "SELL" : "BUY",
-    pair,
-    price: exitPrice,
-    quantity: qty,
-    amount: money(qty * exitPrice),
-    pnl: money(pnl),
-    strategy: settings.strategy,
-    createdAt,
-  });
-
-  return {
-    body: {
-      ok: true,
-      trade: {
-        side: direction === "long" ? "SELL" : "BUY",
-        pair,
-        price: exitPrice,
-        quantity: qty,
-        amount: money(qty * exitPrice),
-        pnl: money(pnl),
-        createdAt,
-      },
-      marketPrice: exitPrice,
-      reason,
-    },
-  };
-}
+/* --------------------------- Live: tick ---------------------------- */
 
 async function handleLiveTick(
   settings: PersistedSettings,
@@ -820,55 +895,288 @@ async function handleLiveTick(
   const pair = resolvePair(settings);
   const symbol = bybit.bybitSymbol(pair);
 
-  const [ticker, position, instrument] = await Promise.all([
+  // Ручное закрытие: снимаем сетку и закрываем все позиции.
+  if (action === "close") {
+    return closeAllLive(settings, creds, pair, symbol);
+  }
+
+  const positions = await syncLivePositions(settings, creds, pair, symbol);
+
+  if (settings.status !== "running") {
+    return {
+      body: { ok: true, trade: null, marketPrice: 0, reason: "stopped" },
+    };
+  }
+
+  if (settings.gridMode === "pyramid") {
+    return pyramidTick(settings, creds, pair, symbol, positions);
+  }
+  return singleTick(settings, creds, pair, symbol, positions);
+}
+
+async function closeAllLive(
+  settings: PersistedSettings,
+  creds: bybit.BybitCreds,
+  pair: string,
+  symbol: string,
+): Promise<LocalResponse> {
+  const since = Date.now() - 5000;
+  await bybit.cancelAllPending(httpRequest, creds, symbol);
+
+  const positions = await bybit.getPositions(httpRequest, creds, symbol);
+  const instrument = await bybit.getInstrument(httpRequest, symbol);
+
+  // Сначала «усыновляем» позиции без локальной записи, чтобы закрытие попало в статистику.
+  for (const side of ["long", "short"] as const) {
+    const position = positions[side];
+    if (position && !settings.openTrades[side]) {
+      settings.openTrades[side] = {
+        symbol,
+        direction: side,
+        qty: position.size,
+        entry: position.entry,
+        openedAt: new Date(since).toISOString(),
+      };
+    }
+  }
+  saveSettings(settings);
+
+  let anyClosed = false;
+  for (const side of ["long", "short"] as const) {
+    const position = positions[side];
+    if (!position) continue;
+    const qty = bybit.roundQty(position.size, instrument.qtyStep);
+    if (qty <= 0) continue;
+    await bybit.closePositionOrder(httpRequest, creds, {
+      symbol,
+      qty,
+      side,
+      positionIdx: bybit.positionIdxFor(settings.positionMode, side),
+    });
+    anyClosed = true;
+  }
+
+  // Записываем закрытия (TP/SL-строки биржи).
+  await syncLivePositions(settings, creds, pair, symbol);
+
+  const rows = await bybit
+    .getClosedTrades(httpRequest, creds, symbol, 10)
+    .catch(() => [] as bybit.BybitClosedTrade[]);
+  const recent = rows.filter((row) => row.createdTimeMs >= since);
+  const totalPnl = recent.reduce((sum, row) => sum + row.pnl, 0);
+
+  settings.ladderAnchor = null;
+  settings.appliedStops = {};
+  settings.updatedAt = new Date().toISOString();
+  saveSettings(settings);
+
+  if (!anyClosed && recent.length === 0) {
+    return { body: { ok: true, trade: null, marketPrice: 0, reason: "no-position" } };
+  }
+
+  const createdAt = new Date().toISOString();
+  return {
+    body: {
+      ok: true,
+      trade: {
+        side: "SELL",
+        pair,
+        price: recent[0]?.exit ?? 0,
+        quantity: recent[0]?.qty ?? 0,
+        amount: 0,
+        pnl: money(totalPnl),
+        createdAt,
+      },
+      marketPrice: recent[0]?.exit ?? 0,
+      reason: "manual-close",
+    },
+  };
+}
+
+/**
+ * Пирамида 5+5: лимитная сетка в каждую сторону вокруг якорной цены,
+ * общий TP/SL на позицию (уровень биржи), пополнение после исполнений и целей.
+ */
+async function pyramidTick(
+  settings: PersistedSettings,
+  creds: bybit.BybitCreds,
+  pair: string,
+  symbol: string,
+  positions: { long: LivePosition | null; short: LivePosition | null },
+): Promise<LocalResponse> {
+  if (settings.positionMode !== "hedge") {
+    return errorBody(
+      "Пирамида требует режим хедж: закройте позиции на других символах и перезапустите бота",
+      500,
+    );
+  }
+
+  const [ticker, instrument, balance] = await Promise.all([
     bybit.getTicker(httpRequest, symbol),
-    bybit.getPosition(httpRequest, creds, symbol),
+    bybit.getInstrument(httpRequest, symbol),
+    bybit.getBalance(httpRequest, creds),
+  ]);
+  const price = ticker.price;
+  const marketPrice = price;
+
+  // 1. TP/SL на существующих позициях (по средней цене входа).
+  const { takeProfit, stopLoss } = thresholdsFor(settings);
+  for (const side of ["long", "short"] as const) {
+    const position = positions[side];
+    if (!position || position.entry <= 0) continue;
+    const tp = bybit.roundPrice(
+      side === "long"
+        ? position.entry * (1 + takeProfit)
+        : position.entry * (1 - takeProfit),
+      instrument.tickSize,
+    );
+    const sl = bybit.roundPrice(
+      side === "long"
+        ? position.entry * (1 - stopLoss)
+        : position.entry * (1 + stopLoss),
+      instrument.tickSize,
+    );
+    const applied = settings.appliedStops[side];
+    const unchanged =
+      applied &&
+      Math.abs(applied.entry - position.entry) <= instrument.tickSize &&
+      Math.abs(applied.tp - tp) <= instrument.tickSize &&
+      Math.abs(applied.sl - sl) <= instrument.tickSize;
+    if (unchanged) continue;
+    await bybit.setPositionTradingStop(httpRequest, creds, {
+      symbol,
+      side,
+      takeProfit: tp,
+      stopLoss: sl,
+      positionIdx: bybit.positionIdxFor(settings.positionMode, side),
+    });
+    settings.appliedStops[side] = { entry: position.entry, tp, sl };
+    settings.updatedAt = new Date().toISOString();
+    saveSettings(settings);
+  }
+
+  // 2. Якорь сетки: сброс при сильном уходе цены.
+  const step = gridStepFor(settings);
+  const now = Date.now();
+  let anchor = settings.ladderAnchor;
+  if (
+    anchor &&
+    Math.abs(price / anchor.price - 1) > 4 * step &&
+    now - Date.parse(anchor.at) > COOLDOWN_MS
+  ) {
+    await bybit.cancelAllPending(httpRequest, creds, symbol);
+    anchor = null;
+    settings.ladderAnchor = null;
+    settings.appliedStops = {};
+    saveSettings(settings);
+  }
+  if (!anchor) {
+    if (
+      settings.lastTradeAt &&
+      now - new Date(settings.lastTradeAt).getTime() < COOLDOWN_MS
+    ) {
+      return { body: { ok: true, trade: null, marketPrice, reason: "cooldown" } };
+    }
+    anchor = { price, at: new Date(now).toISOString() };
+    settings.ladderAnchor = anchor;
+    settings.lastTradeAt = anchor.at;
+    settings.updatedAt = anchor.at;
+    saveSettings(settings);
+  }
+
+  // 3. Сколько уровней и какого объёма можем позволить.
+  const minNotional = instrument.minOrderQty * price;
+  const sideBudget = Math.min(settings.budget, balance.equity / 2);
+  if (minNotional <= 0 || sideBudget < minNotional) {
+    return { body: { ok: true, trade: null, marketPrice, reason: "low-balance" } };
+  }
+  const levels = Math.max(1, Math.min(GRID_LEVELS, Math.floor(sideBudget / minNotional)));
+  const layerQty = Math.max(
+    bybit.roundQty(sideBudget / levels / price, instrument.qtyStep),
+    instrument.minOrderQty,
+  );
+
+  // 4. Размещаем недостающие слои.
+  const pending = await bybit.getPendingLimits(httpRequest, creds, symbol);
+  const sides = sidesFor(settings);
+  let placed = 0;
+
+  for (const side of sides) {
+    const sidePending = pending.filter((order) => order.side === side);
+    const position = positions[side];
+    let usedNotional =
+      (position?.size ?? 0) * price +
+      sidePending.reduce((sum, order) => sum + order.qty * order.price, 0);
+
+    for (let level = 1; level <= levels; level += 1) {
+      const levelPrice = bybit.roundPrice(
+        side === "long"
+          ? anchor.price * (1 - step * level)
+          : anchor.price * (1 + step * level),
+        instrument.tickSize,
+      );
+      const alreadyPlaced = sidePending.some(
+        (order) => Math.abs(order.price - levelPrice) <= instrument.tickSize,
+      );
+      if (alreadyPlaced) continue;
+      const nextNotional = usedNotional + layerQty * price;
+      if (nextNotional > sideBudget * 1.1) break; // бюджет стороны исчерпан
+      await bybit.placeLimitOrder(httpRequest, creds, {
+        symbol,
+        direction: side,
+        price: levelPrice,
+        qty: layerQty,
+        positionIdx: bybit.positionIdxFor(settings.positionMode, side),
+      });
+      usedNotional += layerQty * price;
+      placed += 1;
+    }
+  }
+
+  const openCount = (positions.long ? 1 : 0) + (positions.short ? 1 : 0);
+  return {
+    body: {
+      ok: true,
+      trade: null,
+      marketPrice,
+      reason: placed > 0 ? "grid-placed" : openCount > 0 ? "grid-holding" : "grid-idle",
+    },
+  };
+}
+
+/** v1.1: одна сделка по сигналу (рынок) с TP/SL на ордере. */
+async function singleTick(
+  settings: PersistedSettings,
+  creds: bybit.BybitCreds,
+  pair: string,
+  symbol: string,
+  positions: { long: LivePosition | null; short: LivePosition | null },
+): Promise<LocalResponse> {
+  const [ticker, instrument] = await Promise.all([
+    bybit.getTicker(httpRequest, symbol),
     bybit.getInstrument(httpRequest, symbol),
   ]);
   const marketPrice = ticker.price;
-
-  // Ручное закрытие позиции.
-  if (action === "close") {
-    if (position.size <= 0) {
-      return { body: { ok: true, trade: null, marketPrice, reason: "no-position" } };
-    }
-    return recordLiveClose(settings, creds, pair, symbol, position, marketPrice, "manual-close");
-  }
-
-  if (settings.status !== "running") {
-    return { body: { ok: true, trade: null, marketPrice, reason: "stopped" } };
-  }
+  const position = positions.long ?? positions.short;
 
   // Позиция открыта: TP/SL стоят на бирже, ниже — локальная страховка.
-  if (position.size > 0) {
-    const entry = position.entry || settings.openTrade?.entry || 0;
-    const direction = position.side ?? settings.openTrade?.direction ?? "long";
+  if (position) {
+    const side = position.side ?? "long";
+    const entry = position.entry || settings.openTrades[side]?.entry || 0;
     const { takeProfit, stopLoss } = thresholdsFor(settings);
     const ratio =
-      direction === "long"
-        ? (marketPrice - entry) / entry
-        : (entry - marketPrice) / entry;
+      side === "long" ? (marketPrice - entry) / entry : (entry - marketPrice) / entry;
     const targetHit = entry > 0 && ratio >= takeProfit;
     const stopHit = entry > 0 && ratio <= -stopLoss;
     if (targetHit || stopHit) {
-      return recordLiveClose(
-        settings,
-        creds,
-        pair,
-        symbol,
-        position,
-        marketPrice,
-        targetHit ? "risk-target" : "stop-loss",
-      );
+      return recordSingleClose(settings, creds, pair, symbol, position, marketPrice, targetHit ? "risk-target" : "stop-loss");
     }
     return { body: { ok: true, trade: null, marketPrice, reason: "holding" } };
   }
 
-  // Позиции нет: решаем, входить ли.
-  const cooldownMs = 20_000;
   if (
     settings.lastTradeAt &&
-    Date.now() - new Date(settings.lastTradeAt).getTime() < cooldownMs
+    Date.now() - new Date(settings.lastTradeAt).getTime() < COOLDOWN_MS
   ) {
     return { body: { ok: true, trade: null, marketPrice, reason: "cooldown" } };
   }
@@ -889,13 +1197,9 @@ async function handleLiveTick(
 
   const { takeProfit, stopLoss } = thresholdsFor(settings);
   const tp =
-    direction === "long"
-      ? marketPrice * (1 + takeProfit)
-      : marketPrice * (1 - takeProfit);
+    direction === "long" ? marketPrice * (1 + takeProfit) : marketPrice * (1 - takeProfit);
   const sl =
-    direction === "long"
-      ? marketPrice * (1 - stopLoss)
-      : marketPrice * (1 + stopLoss);
+    direction === "long" ? marketPrice * (1 - stopLoss) : marketPrice * (1 + stopLoss);
 
   const createdAt = new Date().toISOString();
   await bybit.placeEntryOrder(httpRequest, creds, {
@@ -907,7 +1211,7 @@ async function handleLiveTick(
     positionIdx: bybit.positionIdxFor(settings.positionMode, direction),
   });
 
-  settings.openTrade = {
+  settings.openTrades[direction] = {
     symbol,
     direction,
     qty,
@@ -944,6 +1248,102 @@ async function handleLiveTick(
       reason: "signal-entry",
     },
   };
+}
+
+async function recordSingleClose(
+  settings: PersistedSettings,
+  creds: bybit.BybitCreds,
+  pair: string,
+  symbol: string,
+  position: LivePosition,
+  marketPrice: number,
+  reason: string,
+): Promise<LocalResponse> {
+  const instrument = await bybit.getInstrument(httpRequest, symbol);
+  const qty = bybit.roundQty(position.size, instrument.qtyStep);
+  if (qty <= 0) {
+    return { body: { ok: true, trade: null, marketPrice, reason: "no-position" } };
+  }
+
+  const direction = position.side ?? "long";
+  await bybit.closePositionOrder(httpRequest, creds, {
+    symbol,
+    qty,
+    side: direction,
+    positionIdx: bybit.positionIdxFor(settings.positionMode, direction),
+  });
+
+  const openTrade = settings.openTrades[direction];
+  const since = openTrade ? Date.parse(openTrade.openedAt) : Date.now() - 600_000;
+  const closed = await fetchClosedMatch(creds, symbol, direction, since);
+  const pnl = closed?.pnl ?? position.unrealizedPnl ?? 0;
+  const exitPrice = closed?.exit || marketPrice;
+  const createdAt = closed?.createdAt ?? new Date().toISOString();
+
+  settings.realizedPnl = money(settings.realizedPnl + pnl);
+  settings.totalTrades += 1;
+  settings.winningTrades += pnl > 0 ? 1 : 0;
+  settings.lastTradeAt = createdAt;
+  settings.openTrades[direction] = null;
+  delete settings.appliedStops[direction];
+  settings.updatedAt = createdAt;
+  saveSettings(settings);
+  pushTrade({
+    side: direction === "long" ? "SELL" : "BUY",
+    pair,
+    price: exitPrice,
+    quantity: qty,
+    amount: money(qty * exitPrice),
+    pnl: money(pnl),
+    strategy: settings.strategy,
+    createdAt,
+  });
+
+  return {
+    body: {
+      ok: true,
+      trade: {
+        side: direction === "long" ? "SELL" : "BUY",
+        pair,
+        price: exitPrice,
+        quantity: qty,
+        amount: money(qty * exitPrice),
+        pnl: money(pnl),
+        createdAt,
+      },
+      marketPrice: exitPrice,
+      reason,
+    },
+  };
+}
+
+/**
+ * Фильтр входа (режим «одна сделка»): по последним свечам определяем
+ * направление и решаем, стоит ли открывать сделку.
+ */
+async function entrySignal(
+  settings: PersistedSettings,
+  symbol: string,
+): Promise<"long" | "short" | null> {
+  const closes = await bybit.getKlines(httpRequest, symbol, "1D").catch(() => [] as number[]);
+  if (closes.length < 4) return null;
+  const last = closes[closes.length - 1];
+  const reference = closes[Math.max(0, closes.length - 7)];
+  const momentum = reference > 0 ? (last - reference) / reference : 0;
+
+  let direction: "long" | "short";
+  if (settings.strategy === "breakout") {
+    if (Math.abs(momentum) < 0.0015) return null;
+    direction = momentum > 0 ? "long" : "short";
+  } else if (settings.strategy === "mean_reversion") {
+    direction = momentum < 0 ? "long" : "short";
+  } else {
+    direction = momentum >= 0 ? "long" : "short";
+  }
+
+  if (settings.tradeSide === "long") return direction === "long" ? "long" : null;
+  if (settings.tradeSide === "short") return direction === "short" ? "short" : null;
+  return direction;
 }
 
 /* ------------------------------------------------------------------ */
