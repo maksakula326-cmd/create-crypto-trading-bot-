@@ -35,6 +35,9 @@ class MainActivity : Activity() {
         wv.settings.setSupportZoom(false)
         wv.settings.builtInZoomControls = false
 
+        // Нативный HTTP-мост: запросы к Bybit в обход CORS-политики WebView.
+        wv.addJavascriptInterface(PulseHttp(), "PulseHttp")
+
         val assetLoader = WebViewAssetLoader.Builder()
             .setDomain(APP_HOST)
             .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))

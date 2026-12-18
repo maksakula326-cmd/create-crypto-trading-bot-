@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
-import type { ChartRange, MarketSnapshot, TradingPair } from "@/lib/market";
+import type { ChartRange, MarketSnapshot } from "@/lib/market";
 
 type TradeRecord = {
   id: number;
@@ -18,7 +18,7 @@ type TradeRecord = {
 
 type Settings = {
   status: string;
-  pair: TradingPair;
+  pair: string;
   strategy: string;
   riskProfile: string;
   budget: number;
@@ -27,6 +27,11 @@ type Settings = {
   positionQuantity: number;
   entryPrice: number;
   lastTradeAt: string | null;
+  mode: string;
+  tradeSide: string;
+  watchlist: string[];
+  hasApiKey: boolean;
+  positionSide: string | null;
 };
 
 type DashboardData = {
@@ -45,7 +50,18 @@ type DashboardData = {
   };
 };
 
-type ConfigDraft = Pick<Settings, "pair" | "strategy" | "riskProfile" | "budget">;
+type ConfigDraft = {
+  pair: string;
+  strategy: string;
+  riskProfile: string;
+  budget: number;
+  mode?: string;
+  tradeSide?: string;
+  watchlist?: string[];
+  watchlistText?: string;
+  apiKey?: string;
+  apiSecret?: string;
+};
 type Notice = { text: string; kind: "success" | "error" } | null;
 
 type IconName =
@@ -74,7 +90,7 @@ type IconName =
   | "external"
   | "spark";
 
-const pairs: TradingPair[] = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"];
+const pairs: string[] = ["XAU/USDT", "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT"];
 const strategies = [
   { value: "momentum", label: "Импульсный трейдинг", detail: "Следует за движением рынка" },
   { value: "mean_reversion", label: "Возврат к среднему", detail: "Ищет коррекции цены" },
@@ -85,13 +101,15 @@ const riskProfiles = [
   { value: "balanced", label: "Сбалансированный", detail: "1,4% цель · 1,0% стоп" },
   { value: "aggressive", label: "Высокий", detail: "2,4% цель · 1,6% стоп" },
 ];
-const pairNames: Record<TradingPair, string> = {
+const pairNames: Record<string, string> = {
+  "XAU/USDT": "Gold",
   "BTC/USDT": "Bitcoin",
   "ETH/USDT": "Ethereum",
   "SOL/USDT": "Solana",
   "BNB/USDT": "BNB",
 };
-const pairSymbols: Record<TradingPair, string> = {
+const pairSymbols: Record<string, string> = {
+  "XAU/USDT": "Au",
   "BTC/USDT": "₿",
   "ETH/USDT": "◆",
   "SOL/USDT": "◎",
@@ -292,6 +310,10 @@ export default function TradingDashboard() {
         strategy: payload.settings.strategy,
         riskProfile: payload.settings.riskProfile,
         budget: payload.settings.budget,
+        mode: payload.settings.mode,
+        tradeSide: payload.settings.tradeSide,
+        watchlist: payload.settings.watchlist,
+        watchlistText: payload.settings.watchlist.join(", "),
       });
       setLastUpdated(new Date());
       setNotice((current) => (current?.kind === "error" ? null : current));
@@ -332,6 +354,25 @@ export default function TradingDashboard() {
   const positionValue = data ? data.settings.positionQuantity * data.market.price : 0;
   const currentPair = config?.pair ?? data?.settings.pair ?? "BTC/USDT";
   const isRunning = data?.settings.status === "running";
+  const isLive = (config?.mode ?? data?.settings.mode ?? "paper") === "live";
+
+  /** Черновик настроек, собранный из текущих значений (для всех контролов панели). */
+  function baseDraft(): ConfigDraft {
+    const watchlist =
+      config?.watchlistText !== undefined
+        ? config.watchlistText.split(",").map((item) => item.trim().toUpperCase()).filter(Boolean)
+        : config?.watchlist ?? data?.settings.watchlist ?? pairs;
+    return {
+      pair: currentPair,
+      strategy: config?.strategy ?? data?.settings.strategy ?? "momentum",
+      riskProfile: config?.riskProfile ?? data?.settings.riskProfile ?? "balanced",
+      budget: config?.budget ?? data?.settings.budget ?? 2500,
+      mode: config?.mode ?? data?.settings.mode ?? "paper",
+      tradeSide: config?.tradeSide ?? data?.settings.tradeSide ?? "long",
+      watchlist,
+      watchlistText: config?.watchlistText ?? watchlist.join(", "),
+    };
+  }
 
   const chartLabels = useMemo(() => {
     if (range === "1D") return ["00:00", "06:00", "12:00", "18:00", "Сейчас"];
@@ -345,16 +386,30 @@ export default function TradingDashboard() {
     setBusy("save");
     setNotice(null);
     try {
+      const payload: Record<string, unknown> = {
+        action: "configure",
+        pair: draft.pair,
+        strategy: draft.strategy,
+        riskProfile: draft.riskProfile,
+        budget: draft.budget,
+        mode: draft.mode ?? data?.settings.mode ?? "paper",
+        tradeSide: draft.tradeSide ?? data?.settings.tradeSide ?? "long",
+        watchlist: (draft.watchlistText !== undefined
+          ? draft.watchlistText.split(",").map((item) => item.trim().toUpperCase()).filter(Boolean)
+          : draft.watchlist ?? data?.settings.watchlist ?? pairs),
+      };
+      if (draft.apiKey) payload.apiKey = draft.apiKey;
+      if (draft.apiSecret) payload.apiSecret = draft.apiSecret;
       const response = await fetch("/api/bot", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "configure", ...draft }),
+        body: JSON.stringify(payload),
       });
       const result = (await response.json()) as { error?: string };
       if (!response.ok) throw new Error(result.error || "Не удалось сохранить настройки");
       setConfig(draft);
       await refresh(true);
-      setNotice({ text: "Настройки стратегии сохранены", kind: "success" });
+      setNotice({ text: "Настройки сохранены", kind: "success" });
     } catch (error) {
       setNotice({ text: error instanceof Error ? error.message : "Не удалось сохранить настройки", kind: "error" });
     } finally {
@@ -362,8 +417,8 @@ export default function TradingDashboard() {
     }
   }
 
-  async function selectPair(pair: TradingPair) {
-    const next = { ...(config ?? { pair: currentPair, strategy: "momentum", riskProfile: "balanced", budget: 2500 }), pair };
+  async function selectPair(pair: string) {
+    const next: ConfigDraft = { ...baseDraft(), pair };
     setConfig(next);
     await saveConfig(next);
   }
@@ -515,7 +570,11 @@ export default function TradingDashboard() {
               <p>Рынок меняется. Ваша стратегия работает.</p>
             </div>
             <div className="intro-right">
-              <div className="paper-label"><span className="paper-dot" /> PAPER TRADING <span className="paper-label-separator">·</span> Без реальных ордеров</div>
+              {isLive ? (
+                <div className="paper-label live"><span className="paper-dot" /> LIVE TRADING <span className="paper-label-separator">·</span> Реальные ордера Bybit</div>
+              ) : (
+                <div className="paper-label"><span className="paper-dot" /> PAPER TRADING <span className="paper-label-separator">·</span> Без реальных ордеров</div>
+              )}
               <span className="last-sync">{lastUpdated ? `Обновлено ${lastUpdated.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}` : "Подключаемся к рынку…"}</span>
             </div>
           </div>
@@ -531,11 +590,11 @@ export default function TradingDashboard() {
           <section className="market-section" id="market">
             <div className="section-heading market-heading">
               <div><span className="section-kicker">РЫНОК СЕЙЧАС</span><h2>Избранные активы</h2></div>
-              <span className="market-feed-label"><i />{data?.market.source === "binance" ? "Данные Binance" : "Демо-поток"} <span>·</span> обновление каждые 15 сек</span>
+              <span className="market-feed-label"><i />{data?.market.source === "binance" ? "Данные Binance" : data?.market.source === "bybit" ? "Данные Bybit" : "Демо-поток"} <span>·</span> обновление каждые 15 сек</span>
             </div>
             <div className="market-grid">
               {(data?.markets ?? pairs.map((pair) => ({ pair, price: 0, changePercent: 0, high24h: 0, low24h: 0, volume24h: 0, chartPrices: [], source: "fallback" as const }))).map((market, index) => {
-                const pair = market.pair as TradingPair;
+                const pair = market.pair;
                 const positive = market.changePercent >= 0;
                 const active = currentPair === pair;
                 return (
@@ -549,7 +608,7 @@ export default function TradingDashboard() {
                     <div className="coin-icon"><span className={`coin-symbol coin-${pair.split("/")[0].toLowerCase()}`}>{pairSymbols[pair]}</span></div>
                     <div className="market-card-top"><span>{pair.split("/")[0]} <small>/ USDT</small></span><span className={`market-change ${positive ? "positive" : "negative"}`}><Icon name={positive ? "arrow-up" : "arrow-down"} size={13} />{formatPercent(market.changePercent)}</span></div>
                     <strong className="market-price">{market.price > 0 ? formatPrice(market.price) : "—"}</strong>
-                    <div className="market-card-footer"><span>{pairNames[pair]}</span><MiniSparkline positive={positive} seed={index + 2} /></div>
+                    <div className="market-card-footer"><span>{pairNames[pair] ?? pair.split("/")[0]}</span><MiniSparkline positive={positive} seed={index + 2} /></div>
                   </button>
                 );
               })}
@@ -605,7 +664,7 @@ export default function TradingDashboard() {
                 </div>
                 <span className={`bot-state ${isRunning ? "running" : "stopped"}`}><i />{isRunning ? "Активен" : "На паузе"}</span>
               </div>
-              <div className="bot-description">Ваш алгоритм анализирует рынок и исполняет сделки в безопасном режиме симуляции.</div>
+              <div className="bot-description">{isLive ? "Ваш алгоритм анализирует рынок и исполняет реальные ордера на Bybit. Тейк-профит и стоп-лосс ставятся на бирже." : "Ваш алгоритм анализирует рынок и исполняет сделки в безопасном режиме симуляции."}</div>
 
               <div className="bot-live-indicator">
                 <div className={`bot-orbit ${isRunning ? "is-running" : ""}`}><span className="orbit-core"><Icon name="pulse" size={23} /></span><i className="orbit-satellite" /></div>
@@ -624,11 +683,11 @@ export default function TradingDashboard() {
                 {busy === "start" || busy === "stop" ? "Секунду…" : isRunning ? "Приостановить бота" : "Запустить бота"}
                 <Icon name="arrow-right" size={17} />
               </button>
-              <div className="bot-disclaimer"><Icon name="shield" size={14} /><span>Только симуляция. Реальные средства не используются.</span></div>
+              <div className="bot-disclaimer"><Icon name="shield" size={14} /><span>{isLive ? "Реальная торговля. Используйте API-ключ только для торговли, без права вывода средств." : "Только симуляция. Реальные средства не используются."}</span></div>
 
               {data && data.settings.positionQuantity > 0 && (
                 <div className="open-position-card">
-                  <div className="position-copy"><span>ОТКРЫТАЯ ПОЗИЦИЯ · {data.settings.pair}</span><strong>{formatQuantity(data.settings.positionQuantity)} <small>{data.settings.pair.split("/")[0]}</small></strong></div>
+                  <div className="position-copy"><span>ОТКРЫТАЯ ПОЗИЦИЯ · {data.settings.positionSide === "short" ? "ШОРТ" : "ЛОНГ"} · {data.settings.pair}</span><strong>{formatQuantity(data.settings.positionQuantity)} <small>{data.settings.pair.split("/")[0]}</small></strong></div>
                   <div className="position-value"><span>Нереализованный P&amp;L</span><strong className={data.summary.unrealizedPnl >= 0 ? "text-up" : "text-down"}>{formatMoney(data.summary.unrealizedPnl)}</strong></div>
                   <button type="button" className="close-position-button" disabled={busy === "close"} onClick={() => void closePosition()}>{busy === "close" ? "Закрываем…" : "Закрыть"}</button>
                 </div>
@@ -660,7 +719,7 @@ export default function TradingDashboard() {
                   </tbody>
                 </table>
               </div>
-              <div className="trades-footer"><span><Icon name="shield" size={14} /> Все сделки проходят в режиме симуляции</span><span>Win rate <strong>{data?.summary.winRate.toFixed(0) ?? "0"}%</strong></span></div>
+              <div className="trades-footer"><span><Icon name="shield" size={14} /> {isLive ? "Сделки исполнены на Bybit" : "Все сделки проходят в режиме симуляции"}</span><span>Win rate <strong>{data?.summary.winRate.toFixed(0) ?? "0"}%</strong></span></div>
             </section>
 
             <section className="panel settings-panel" id="strategy" aria-labelledby="strategy-title">
@@ -670,11 +729,11 @@ export default function TradingDashboard() {
               </div>
 
               <label className="field-label" htmlFor="strategy-select">Стратегия</label>
-              <div className="select-wrap"><select id="strategy-select" value={config?.strategy ?? data?.settings.strategy ?? "momentum"} onChange={(event) => setConfig((current) => ({ ...(current ?? { pair: currentPair, strategy: "momentum", riskProfile: "balanced", budget: 2500 }), strategy: event.target.value }))}>{strategies.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select><Icon name="chevron" size={15} /></div>
+              <div className="select-wrap"><select id="strategy-select" value={config?.strategy ?? data?.settings.strategy ?? "momentum"} onChange={(event) => setConfig({ ...baseDraft(), strategy: event.target.value })}>{strategies.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select><Icon name="chevron" size={15} /></div>
               <p className="field-hint">{strategy.detail}</p>
 
               <div className="risk-label-row"><label className="field-label" htmlFor="risk-select">Риск-профиль</label><span className="risk-badge"><Icon name="shield" size={12} /> {risk.label}</span></div>
-              <div className="select-wrap"><select id="risk-select" value={config?.riskProfile ?? data?.settings.riskProfile ?? "balanced"} onChange={(event) => setConfig((current) => ({ ...(current ?? { pair: currentPair, strategy: "momentum", riskProfile: "balanced", budget: 2500 }), riskProfile: event.target.value }))}>{riskProfiles.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select><Icon name="chevron" size={15} /></div>
+              <div className="select-wrap"><select id="risk-select" value={config?.riskProfile ?? data?.settings.riskProfile ?? "balanced"} onChange={(event) => setConfig({ ...baseDraft(), riskProfile: event.target.value })}>{riskProfiles.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}</select><Icon name="chevron" size={15} /></div>
               <p className="field-hint">{risk.detail}</p>
 
               <div className="budget-heading"><label className="field-label" htmlFor="budget-range">Размер одной сделки</label><strong>{formatMoney(config?.budget ?? data?.settings.budget ?? 2500, 0)}</strong></div>
@@ -687,9 +746,83 @@ export default function TradingDashboard() {
                 step="100"
                 value={config?.budget ?? data?.settings.budget ?? 2500}
                 style={{ "--range-progress": `${(((config?.budget ?? data?.settings.budget ?? 2500) - 100) / 4900) * 100}%` } as React.CSSProperties}
-                onChange={(event) => setConfig((current) => ({ ...(current ?? { pair: currentPair, strategy: "momentum", riskProfile: "balanced", budget: 2500 }), budget: Number(event.target.value) }))}
+                onChange={(event) => setConfig({ ...baseDraft(), budget: Number(event.target.value) })}
               />
               <div className="budget-limits"><span>$100</span><span>$5 000</span></div>
+
+              <hr className="settings-divider" />
+              <div className="settings-subtitle"><Icon name="wallet" size={14} /> Биржа и API-ключи</div>
+
+              <label className="field-label" htmlFor="mode-select">Режим торговли</label>
+              <div className="select-wrap">
+                <select
+                  id="mode-select"
+                  value={config?.mode ?? data?.settings.mode ?? "paper"}
+                  onChange={(event) => setConfig({ ...baseDraft(), mode: event.target.value })}
+                >
+                  <option value="paper">Бумажная симуляция (без риска)</option>
+                  <option value="live">Реальная торговля · Bybit</option>
+                </select>
+                <Icon name="chevron" size={15} />
+              </div>
+
+              {isLive && (
+                <div className="live-warning">
+                  <Icon name="bolt" size={14} />
+                  <span>Бот будет открывать <strong>реальные ордера</strong> на вашем счёте Bybit. Создайте ключ API <strong>только для торговли</strong>, без права вывода средств.</span>
+                </div>
+              )}
+
+              <label className="field-label" htmlFor="api-key-input">API-ключ Bybit</label>
+              <input
+                id="api-key-input"
+                className="text-input"
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={data?.settings.hasApiKey ? "Ключ сохранён — введите новый для замены" : "Вставьте API-ключ Bybit"}
+                value={config?.apiKey ?? ""}
+                onChange={(event) => setConfig({ ...baseDraft(), apiKey: event.target.value })}
+              />
+
+              <label className="field-label" htmlFor="api-secret-input">Секрет API</label>
+              <input
+                id="api-secret-input"
+                className="text-input"
+                type="password"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={data?.settings.hasApiKey ? "Секрет сохранён — введите новый для замены" : "Вставьте секрет API"}
+                value={config?.apiSecret ?? ""}
+                onChange={(event) => setConfig({ ...baseDraft(), apiSecret: event.target.value })}
+              />
+
+              <label className="field-label" htmlFor="side-select">Направление сделок</label>
+              <div className="select-wrap">
+                <select
+                  id="side-select"
+                  value={config?.tradeSide ?? data?.settings.tradeSide ?? "long"}
+                  onChange={(event) => setConfig({ ...baseDraft(), tradeSide: event.target.value })}
+                >
+                  <option value="long">Только вверх (лонг)</option>
+                  <option value="short">Только вниз (шорт)</option>
+                  <option value="both">Авто по сигналу · лонг или шорт</option>
+                </select>
+                <Icon name="chevron" size={15} />
+              </div>
+
+              <label className="field-label" htmlFor="watchlist-input">Пары для обзора</label>
+              <input
+                id="watchlist-input"
+                className="text-input"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="XAU/USDT, BTC/USDT, ETH/USDT, …"
+                value={config?.watchlistText ?? (data?.settings.watchlist ?? pairs).join(", ")}
+                onChange={(event) => setConfig({ ...baseDraft(), watchlistText: event.target.value })}
+              />
+              <p className="field-hint">До 12 пар через запятую (любые бессрочные контракты Bybit в USDT). Тапните карточку выше, чтобы выбрать торговую пару.</p>
 
               <div className="risk-note"><span className="risk-note-icon"><Icon name="bolt" size={14} /></span><span>Размер сделки не превысит доступный баланс. Стоп-лосс сработает автоматически.</span></div>
               <button type="button" className="save-settings-button" disabled={!data || busy === "save" || busy === "pair"} onClick={() => void saveConfig()}>
@@ -700,7 +833,7 @@ export default function TradingDashboard() {
 
           <footer className="dashboard-footer">
             <div><span className="footer-pulse"><Icon name="pulse" size={15} /></span><span><strong>PULSE</strong> · Торгуйте с ясной головой.</span></div>
-            <span><Icon name="shield" size={13} /> Средства в безопасности · только paper trading</span>
+            <span><Icon name="shield" size={13} /> {isLive ? "Реальная торговля · Bybit · торгуйте на свой риск" : "Средства в безопасности · только paper trading"}</span>
           </footer>
         </main>
       </div>

@@ -10,7 +10,7 @@ export type MarketSnapshot = {
   low24h: number;
   volume24h: number;
   chartPrices: number[];
-  source: "binance" | "fallback";
+  source: "binance" | "fallback" | "bybit";
 };
 
 const fallbackMarkets: Record<TradingPair, Omit<MarketSnapshot, "pair" | "chartPrices" | "source">> = {

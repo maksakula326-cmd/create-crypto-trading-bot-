@@ -98,7 +98,7 @@ jobs:
       - name: Collect outputs
         run: |
           mkdir -p output
-          cp android/app/build/outputs/apk/release/app-release.apk output/PULSE-bot-1.0.0.apk
+          cp android/app/build/outputs/apk/release/app-release.apk output/PULSE-bot.apk
           cp android/keystore/pulse-bot.keystore output/pulse-bot.keystore
 
       - name: Upload APK and keystore
@@ -118,11 +118,11 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git pull --rebase origin "$GITHUB_REF_NAME"
           mkdir -p releases
-          cp output/PULSE-bot-1.0.0.apk releases/
+          cp output/PULSE-bot.apk releases/
           git add releases/ android/keystore/ || true
           if git diff --cached --quiet; then
             echo "Nothing to commit"
           else
-            git commit -m "CI: PULSE-bot-1.0.0.apk [skip ci]"
+            git commit -m "CI: PULSE-bot.apk [skip ci]"
             git push origin "HEAD:$GITHUB_REF_NAME"
           fi
