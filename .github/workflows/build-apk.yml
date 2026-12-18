@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   # Пароль самоподписанного keystore (android/keystore/pulse-bot.keystore).
@@ -107,3 +107,22 @@ jobs:
           name: pulse-bot-apk
           path: output/
           if-no-files-found: error
+
+      # Артефакты Actions скачиваются только через UI, поэтому кладём APK
+      # и (при первой сборке) keystore в репозиторий: файл будет доступен
+      # обычной ссылкой на github.com. [skip ci] предотвращает зацикливание.
+      - name: Commit APK to repository
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          mkdir -p releases
+          cp output/PULSE-bot-1.0.0.apk releases/
+          git add releases/ android/keystore/ || true
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "CI: PULSE-bot-1.0.0.apk [skip ci]"
+            git push origin "HEAD:$GITHUB_REF_NAME"
+          fi
