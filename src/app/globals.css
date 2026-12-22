@@ -193,6 +193,60 @@ button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; bord
 .astra-transmitting-main span { color: var(--muted); font-weight: 600; font-size: 12px; }
 .astra-transmitting-sub { color: var(--muted); font-size: 11px; margin-top: 4px; line-height: 1.45; }
 
+.astra-watchlist {
+  margin-top: 12px;
+  padding: 11px 12px;
+  border: 1px solid #2b4470;
+  border-radius: 10px;
+  background: #0a1526;
+}
+.astra-watchlist-label { color: var(--blue); font-size: 9px; font-weight: 800; letter-spacing: 1.8px; margin-bottom: 8px; }
+.astra-watchlist-row { display: flex; gap: 6px; }
+.astra-watchlist-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 9px;
+  color: var(--txt);
+  background: #050b18;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+.astra-watchlist-input::placeholder { color: var(--muted-2); }
+.astra-watchlist-input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 0; }
+.astra-watchlist-add {
+  flex: none;
+  width: 32px;
+  display: grid; place-items: center;
+  color: #06121f;
+  background: linear-gradient(92deg, #34d399, #a3e635);
+  border-radius: 8px;
+  font-size: 17px; font-weight: 800;
+}
+.astra-watchlist-error { margin-top: 6px; color: var(--red); font-size: 11px; }
+.astra-watchlist-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+.astra-wl-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 4px 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #050b18;
+  color: #c9d8f2;
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 10.5px;
+}
+.astra-wl-chip button {
+  display: grid; place-items: center;
+  width: 16px; height: 16px;
+  border-radius: 50%;
+  color: var(--muted);
+  background: #ffffff14;
+  font-size: 12px; line-height: 1;
+}
+.astra-wl-chip button:hover { color: #fff; background: #ff547066; }
+.astra-watchlist-hint { margin-top: 8px; color: var(--muted-2); font-size: 10.5px; line-height: 1.45; }
+
 .astra-wheel {
   position: relative;
   width: min(440px, 88vw);
@@ -503,6 +557,7 @@ button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; bord
   .astra-stat { margin-bottom: 0; }
   .astra-stat-value { font-size: 17px; }
   .astra-transmitting { grid-column: 1 / -1; margin-top: 4px; }
+  .astra-watchlist { grid-column: 1 / -1; margin-top: 4px; }
   .astra-wheel-right .astra-session-stats { margin-top: 16px; }
   .astra-bottom { grid-template-columns: 1fr; }
   .astra-log { max-height: 260px; }

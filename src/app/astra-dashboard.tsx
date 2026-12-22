@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   AGENTS,
   SESSION,
@@ -200,6 +200,59 @@ function CandleChart({
   );
 }
 
+/* ------------------------------------------------- persistence (localStorage) */
+
+const SNAPSHOT_KEY = "astra-desk-v1";
+const WATCHLIST_KEY = "astra-watchlist-v1";
+
+type PersistedPosition = Position & { lastPrice?: number };
+
+interface DeskSnapshot {
+  version: 1;
+  savedAt: number;
+  mode: "sim" | "live";
+  tick: number;
+  account: { cash: number; startCapital: number; trades: number; wins: number; bestTrade: number };
+  positions: PersistedPosition[];
+  log: LogLine[];
+  markers: TradeMarker[];
+  focusId: string | null;
+  pairsScanned: number;
+  passed: number;
+  blocked: number;
+}
+
+function loadSnapshot(): DeskSnapshot | null {
+  try {
+    const raw = localStorage.getItem(SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DeskSnapshot;
+    if (parsed.version !== 1 || !parsed.account || typeof parsed.account.cash !== "number") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function loadWatchlist(): string[] {
+  try {
+    const raw = localStorage.getItem(WATCHLIST_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((m): m is string => typeof m === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveWatchlist(mints: string[]) {
+  try {
+    localStorage.setItem(WATCHLIST_KEY, JSON.stringify(mints));
+  } catch {
+    // storage unavailable (private mode etc.) — watchlist just won't persist
+  }
+}
+
 /* ------------------------------------------------------------- dashboard */
 
 const SPEEDS = [1, 2, 4] as const;
@@ -225,11 +278,46 @@ export default function AstraDashboard() {
   const [now, setNow] = useState(() => new Date());
   const [mode, setMode] = useState<"sim" | "live">("sim");
   const [lastPoll, setLastPoll] = useState<Date | null>(null);
+  const [watchlist, setWatchlist] = useState<string[]>([]);
+  const [wlInput, setWlInput] = useState("");
+  const [wlError, setWlError] = useState("");
 
   const logIdRef = useRef(100);
   const modeRef = useRef<"sim" | "live">("sim");
   const userToggledRef = useRef(false);
   const livePairsRef = useRef<LiveMetrics[]>([]);
+  const watchlistRef = useRef<string[]>([]);
+  const savedRef = useRef<DeskSnapshot | null>(null);
+  const mergeConsumedRef = useRef(false);
+  const stateRef = useRef<{
+    account: PaperAccount;
+    positions: Position[];
+    log: LogLine[];
+    markers: TradeMarker[];
+    mode: "sim" | "live";
+    tick: number;
+    pairsScanned: number;
+    passed: number;
+    blocked: number;
+    focusId: string;
+    tokens: MemeToken[];
+  } | null>(null);
+
+  useEffect(() => {
+    stateRef.current = {
+      account,
+      positions,
+      log,
+      markers,
+      mode,
+      tick,
+      pairsScanned,
+      passed,
+      blocked,
+      focusId,
+      tokens,
+    };
+  });
   const userFocusUntilRef = useRef(0);
   const lastBuyTickRef = useRef(-99);
   const prevVerdictRef = useRef<string>("BLOCK");
@@ -253,6 +341,102 @@ export default function AstraDashboard() {
       body: JSON.stringify({ action, token, detail }),
     }).catch(() => undefined);
   };
+
+  /* ------------------------------------------------------ session persistence */
+
+  const saveSnapshot = () => {
+    const s = stateRef.current;
+    if (!s) return;
+    try {
+      const snap: DeskSnapshot = {
+        version: 1,
+        savedAt: Date.now(),
+        mode: s.mode,
+        tick: s.tick,
+        account: {
+          cash: s.account.cash,
+          startCapital: s.account.startCapital,
+          trades: s.account.trades,
+          wins: s.account.wins,
+          bestTrade: s.account.bestTrade,
+        },
+        positions: s.positions.map((p) => ({
+          ...p,
+          lastPrice: s.tokens.find((t) => t.id === p.tokenId)?.price ?? p.entryPrice,
+        })),
+        log: s.log.slice(-100),
+        markers: s.markers.slice(-60),
+        focusId: s.focusId,
+        pairsScanned: s.pairsScanned,
+        passed: s.passed,
+        blocked: s.blocked,
+      };
+      localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(snap));
+    } catch {
+      // storage unavailable — session simply won't persist
+    }
+  };
+
+  useEffect(() => {
+    const save = () => saveSnapshot();
+    const id = setInterval(save, 3000);
+    const onVis = () => {
+      if (document.visibilityState === "hidden") save();
+    };
+    window.addEventListener("beforeunload", save);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(id);
+      window.removeEventListener("beforeunload", save);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
+
+  /* restore saved session once, right after mount (avoids hydration mismatch).
+     Reading an external store (localStorage) on mount and seeding state from
+     it is the one legitimate use of setState-in-effect here. */
+  /* eslint-disable react-hooks/set-state-in-effect */
+  useEffect(() => {
+    const snap = loadSnapshot();
+    savedRef.current = snap;
+    const wl = loadWatchlist();
+    if (wl.length) {
+      setWatchlist(wl);
+      watchlistRef.current = wl;
+    }
+    if (!snap) return;
+    if (snap.log?.length) {
+      setLog(snap.log);
+      logIdRef.current = Math.max(100, ...snap.log.map((l) => l.id)) + 1;
+    }
+    if (snap.markers?.length) setMarkers(snap.markers);
+    setTick(snap.tick ?? 0);
+    setPairsScanned(snap.pairsScanned ?? 181);
+    setPassed(snap.passed ?? 8);
+    setBlocked(snap.blocked ?? 6);
+    if (snap.mode === "sim") {
+      setAccount({
+        cash: snap.account.cash,
+        startCapital: snap.account.startCapital,
+        trades: snap.account.trades,
+        wins: snap.account.wins,
+        bestTrade: snap.account.bestTrade,
+        positions: [],
+      });
+      setPositions(
+        (snap.positions ?? []).map((p) => ({
+          tokenId: p.tokenId,
+          quantity: p.quantity,
+          entryPrice: p.entryPrice,
+          sizePct: p.sizePct,
+          cost: p.cost,
+          openedTick: p.openedTick,
+        })),
+      );
+      if (snap.focusId) setFocusId(snap.focusId);
+    }
+  }, []);
+  /* eslint-enable react-hooks/set-state-in-effect */
 
   /* autoscroll terminal */
   useEffect(() => {
@@ -395,26 +579,102 @@ export default function AstraDashboard() {
 
   /* ---------------------------------------------------------- live mode */
 
-  const startLiveSession = (pairs: LiveMetrics[]) => {
+  const startLiveSession = (pairs: LiveMetrics[], source: string, useMerge = false) => {
     const liveTokens = createLiveTokens(pairs);
+    const merge = useMerge && !mergeConsumedRef.current ? savedRef.current : null;
+    if (merge) mergeConsumedRef.current = true;
+
+    let cash = 30;
+    let trades = 0;
+    let wins = 0;
+    let bestTrade = 0;
+    let keptPositions: Position[] = [];
+    let mergedLog: LogLine[] | null = null;
+    let mergedMarkers: TradeMarker[] = [];
+    const closedLines: LogLine[] = [];
+
+    if (merge?.mode === "live") {
+      cash = merge.account.cash;
+      trades = merge.account.trades;
+      wins = merge.account.wins;
+      bestTrade = merge.account.bestTrade;
+      for (const p of merge.positions ?? []) {
+        const stillOnWheel = liveTokens.some((t) => t.id === p.tokenId);
+        if (stillOnWheel) {
+          keptPositions.push({
+            tokenId: p.tokenId,
+            quantity: p.quantity,
+            entryPrice: p.entryPrice,
+            sizePct: p.sizePct,
+            cost: p.cost,
+            openedTick: p.openedTick,
+          });
+        } else {
+          // Token left the wheel while the page was closed: settle at the
+          // last price we honestly saw, and say so in the log.
+          const exitPrice = p.lastPrice ?? p.entryPrice;
+          const proceeds = p.quantity * exitPrice;
+          if (proceeds > 0) {
+            cash += proceeds;
+            trades += 1;
+            const pnl = proceeds - p.cost;
+            if (pnl > 0) wins += 1;
+            bestTrade = Math.max(bestTrade, pnl);
+          }
+          closedLines.push({
+            id: ++logIdRef.current,
+            time: timeLabel(),
+            action: "SYS",
+            token: `${p.tokenId.slice(0, 6)}…`,
+            detail: `closed at last price ${fmtPrice(exitPrice)} (token left wheel)`,
+          });
+        }
+      }
+      mergedLog = merge.log ?? [];
+      mergedMarkers = (merge.markers ?? []).filter((m) => liveTokens.some((t) => t.id === m.tokenId));
+      setTick(merge.tick ?? 0);
+      setPairsScanned(merge.pairsScanned ?? 320);
+      setPassed(merge.passed ?? 0);
+      setBlocked(merge.blocked ?? 0);
+    } else {
+      setTick(0);
+      setPairsScanned(320);
+      setPassed(0);
+      setBlocked(0);
+    }
+
     setTokens(liveTokens);
-    setAccount({ cash: 30, startCapital: 30, trades: 0, wins: 0, bestTrade: 0, positions: [] });
-    setPositions([]);
-    setMarkers([]);
-    setFocusId(liveTokens[0].id);
-    setTick(0);
+    setAccount({ cash, startCapital: 30, trades, wins, bestTrade, positions: keptPositions });
+    setPositions(keptPositions);
+    setMarkers(mergedMarkers);
+    setFocusId(keptPositions[0]?.tokenId ?? liveTokens[0].id);
     setRotation(0);
-    setPairsScanned(320);
-    setPassed(0);
-    setBlocked(0);
     lastBuyTickRef.current = -99;
     prevVerdictRef.current = "";
     userFocusUntilRef.current = 0;
+
     const stamp = timeLabel();
-    setLog([
-      { id: ++logIdRef.current, time: stamp, action: "SYS", token: "DEX", detail: "LIVE prices via DexScreener · paper execution $30" },
-      { id: ++logIdRef.current, time: stamp, action: "SYS", token: "RUG", detail: "rug score = liquidity/age heuristic, not a guarantee" },
-    ]);
+    const filterNote = source === "trending" ? " · liq filter $50K+" : "";
+    const sysLines: LogLine[] = [
+      {
+        id: ++logIdRef.current,
+        time: stamp,
+        action: "SYS",
+        token: "DEX",
+        detail: merge
+          ? `LIVE resumed via DexScreener (${source}) · paper portfolio restored${filterNote}`
+          : `LIVE prices via DexScreener (${source}) · paper execution $30${filterNote}`,
+      },
+      {
+        id: ++logIdRef.current,
+        time: stamp,
+        action: "SYS",
+        token: "RUG",
+        detail: "rug score = liquidity/age heuristic, not a guarantee",
+      },
+      ...closedLines,
+    ];
+    setLog(mergedLog ? [...mergedLog, ...sysLines].slice(-140) : sysLines);
     setMode("live");
     modeRef.current = "live";
     setLastPoll(new Date());
@@ -422,17 +682,17 @@ export default function AstraDashboard() {
 
   const pollLive = async (adopt: boolean) => {
     try {
-      const pairs = await fetchLivePairs();
-      livePairsRef.current = pairs;
+      const result = await fetchLivePairs(watchlistRef.current);
+      livePairsRef.current = result.pairs;
       setLastPoll(new Date());
       if (adopt) {
-        startLiveSession(pairs);
+        startLiveSession(result.pairs, result.source, true);
         return;
       }
       if (modeRef.current === "live") {
         setTokens((prev) =>
           prev.map((tok) => {
-            const m = pairs.find((p) => p.mint === tok.mint);
+            const m = result.pairs.find((p) => p.mint === tok.mint);
             return m ? applyLiveMetrics(tok, m) : tok;
           }),
         );
@@ -462,9 +722,9 @@ export default function AstraDashboard() {
     setMode("live");
     modeRef.current = "live";
     try {
-      const pairs = await fetchLivePairs();
-      livePairsRef.current = pairs;
-      startLiveSession(pairs);
+      const result = await fetchLivePairs(watchlistRef.current);
+      livePairsRef.current = result.pairs;
+      startLiveSession(result.pairs, result.source, true);
     } catch {
       setMode("sim");
       modeRef.current = "sim";
@@ -512,8 +772,11 @@ export default function AstraDashboard() {
   };
 
   const reset = () => {
-    if (modeRef.current === "live" && livePairsRef.current.length >= 2) {
-      startLiveSession(livePairsRef.current);
+    if (modeRef.current === "live") {
+      // Re-fetch so watchlist edits apply; merge is already consumed, so
+      // this starts a fresh $30 paper session (pollLive keeps the old
+      // session untouched if the fetch fails).
+      void pollLive(true);
       setRunning(true);
     } else {
       resetSim();
@@ -524,6 +787,32 @@ export default function AstraDashboard() {
     setFocusId(id);
     userFocusUntilRef.current = tick + 12;
     prevVerdictRef.current = "";
+  };
+
+  const addToWatchlist = (e: FormEvent) => {
+    e.preventDefault();
+    const mint = wlInput.trim();
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint)) {
+      setWlError("Нужен корректный Solana mint (32–44 символа base58)");
+      return;
+    }
+    if (watchlist.includes(mint)) {
+      setWlError("Уже в watchlist");
+      return;
+    }
+    const next = [...watchlist, mint].slice(-12);
+    setWatchlist(next);
+    watchlistRef.current = next;
+    saveWatchlist(next);
+    setWlInput("");
+    setWlError("");
+  };
+
+  const removeFromWatchlist = (mint: string) => {
+    const next = watchlist.filter((m) => m !== mint);
+    setWatchlist(next);
+    watchlistRef.current = next;
+    saveWatchlist(next);
   };
 
   /* ---------------------------------------------------------- derived UI */
@@ -662,6 +951,48 @@ export default function AstraDashboard() {
                 : `${focused.name} · liq ${fmtUsd(focused.liquidity)} · holders ${focused.holders.toLocaleString("en-US")}`}
             </div>
           </div>
+
+          <form className="astra-watchlist" onSubmit={addToWatchlist}>
+            <div className="astra-watchlist-label">WATCHLIST · LIVE TOKENS</div>
+            <div className="astra-watchlist-row">
+              <input
+                value={wlInput}
+                onChange={(e) => {
+                  setWlInput(e.target.value);
+                  setWlError("");
+                }}
+                placeholder="Solana mint адрес…"
+                aria-label="Solana mint address"
+                spellCheck={false}
+                className="astra-watchlist-input"
+              />
+              <button type="submit" className="astra-watchlist-add" aria-label="Add mint to watchlist">
+                +
+              </button>
+            </div>
+            {wlError && <div className="astra-watchlist-error">{wlError}</div>}
+            {watchlist.length > 0 && (
+              <div className="astra-watchlist-chips">
+                {watchlist.map((mint) => (
+                  <span key={mint} className="astra-wl-chip" title={mint}>
+                    {mint.slice(0, 4)}…{mint.slice(-4)}
+                    <button
+                      type="button"
+                      onClick={() => removeFromWatchlist(mint)}
+                      aria-label={`Remove ${mint} from watchlist`}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="astra-watchlist-hint">
+              {watchlist.length
+                ? "LIVE берёт эти токены; правки применятся при следующем LIVE/Reset"
+                : "пусто = trending-лента DexScreener (liq ≥ $50K)"}
+            </div>
+          </form>
         </div>
 
         <div className="astra-wheel-center">
