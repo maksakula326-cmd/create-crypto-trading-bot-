@@ -1,0 +1,705 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AGENTS,
+  SESSION,
+  ambientLogLine,
+  consensusOf,
+  createInitialAccount,
+  createInitialLog,
+  createInitialTokens,
+  evaluateToken,
+  fmtCompact,
+  fmtPrice,
+  fmtUsd,
+  stepTokens,
+  type LogLine,
+  type MemeToken,
+  type PaperAccount,
+  type Position,
+  type TradeMarker,
+} from "@/lib/astra-engine";
+
+/* ------------------------------------------------------------------ logo */
+
+function KnotLogo({ size = 34 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 100 100" fill="none" aria-hidden="true">
+      <g stroke="currentColor" strokeWidth="6">
+        <ellipse cx="50" cy="50" rx="40" ry="23" />
+        <ellipse cx="50" cy="50" rx="40" ry="23" transform="rotate(60 50 50)" />
+        <ellipse cx="50" cy="50" rx="40" ry="23" transform="rotate(120 50 50)" />
+      </g>
+    </svg>
+  );
+}
+
+function PlayIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 4.5v15l13-7.5-13-7.5Z" fill="currentColor" />
+    </svg>
+  );
+}
+
+function PauseIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <rect x="6" y="4" width="4.4" height="16" rx="1" />
+      <rect x="13.6" y="4" width="4.4" height="16" rx="1" />
+    </svg>
+  );
+}
+
+function ResetIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+      <path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4" />
+    </svg>
+  );
+}
+
+/* ----------------------------------------------------------------- chart */
+
+function CandleChart({
+  token,
+  markers,
+  nowMs,
+}: {
+  token: MemeToken;
+  markers: TradeMarker[];
+  nowMs: number;
+}) {
+  const W = 860;
+  const H = 360;
+  const padR = 74;
+  const padT = 14;
+  const chartH = H - 64; // room for volume + time axis
+  const volH = 44;
+
+  const all = token.candles;
+  const windowSize = 72;
+  const offset = Math.max(0, all.length - windowSize);
+  const candles = all.slice(offset);
+
+  const ma = candles.map((_, i) => {
+    const slice = candles.slice(Math.max(0, i - 19), i + 1);
+    return slice.reduce((s, c) => s + c.close, 0) / slice.length;
+  });
+
+  let min = Infinity;
+  let max = -Infinity;
+  let volMax = 0;
+  for (const c of candles) {
+    min = Math.min(min, c.low);
+    max = Math.max(max, c.high);
+    volMax = Math.max(volMax, c.volume);
+  }
+  const span = max - min || 1;
+  min -= span * 0.08;
+  max += span * 0.08;
+
+  const x = (i: number) => (i + 0.5) * ((W - padR) / candles.length);
+  const y = (v: number) => padT + (1 - (v - min) / (max - min)) * chartH;
+  const step = (W - padR) / candles.length;
+  const bodyW = Math.max(2, step * 0.62);
+
+  const last = candles[candles.length - 1];
+  const up = last.close >= last.open;
+  const lastColor = up ? "#2fe6a8" : "#ff5470";
+
+  const maPoints = ma.map((v, i) => `${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  const axisValues = [0, 1, 2, 3].map((i) => min + ((max - min) * i) / 3).reverse();
+  const fmtTime = (globalIndex: number) => {
+    const d = new Date(nowMs - (all.length - 1 - globalIndex) * 60_000);
+    return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  };
+
+  return (
+    <svg className="candle-chart" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`Candlestick chart for ${token.name}`}>
+      {axisValues.map((v, i) => (
+        <g key={i}>
+          <line x1="0" x2={W - padR} y1={y(v)} y2={y(v)} className="chart-grid" />
+          <text x={W - padR + 8} y={y(v) + 3} className="chart-axis">
+            {fmtPrice(v)}
+          </text>
+        </g>
+      ))}
+
+      {candles.map((c, i) => {
+        const isUp = c.close >= c.open;
+        const color = isUp ? "#2fe6a8" : "#ff4d7a";
+        const volBarH = Math.max(2, (c.volume / volMax) * volH);
+        return (
+          <g key={i}>
+            <line x1={x(i)} x2={x(i)} y1={y(c.high)} y2={y(c.low)} stroke={color} strokeWidth="1.1" />
+            <rect
+              x={x(i) - bodyW / 2}
+              y={y(Math.max(c.open, c.close))}
+              width={bodyW}
+              height={Math.max(1.2, Math.abs(y(c.open) - y(c.close)))}
+              fill={color}
+              opacity="0.92"
+            />
+            <rect
+              x={x(i) - bodyW / 2}
+              y={padT + chartH + volH - volBarH}
+              width={bodyW}
+              height={volBarH}
+              fill={color}
+              opacity="0.45"
+            />
+          </g>
+        );
+      })}
+
+      <polyline points={maPoints} fill="none" stroke="#b9a5ff" strokeWidth="1.6" opacity="0.85" />
+
+      <line x1="0" x2={W - padR} y1={y(last.close)} y2={y(last.close)} stroke={lastColor} strokeWidth="1" strokeDasharray="4 4" opacity="0.7" />
+      <g>
+        <rect x={W - padR + 4} y={y(last.close) - 10} width="66" height="20" rx="4" fill={lastColor} />
+        <text x={W - padR + 37} y={y(last.close) + 4} textAnchor="middle" className="chart-last">
+          {fmtPrice(last.close)}
+        </text>
+      </g>
+
+      {markers
+        .filter((m) => m.tokenId === token.id)
+        .map((m, i) => {
+          const local = m.candleIndex - offset;
+          if (local < 0 || local >= candles.length) return null;
+          const c = candles[local];
+          const isBuy = m.side === "BUY";
+          const label = isBuy ? "Buy" : m.pnlPct !== undefined ? `${m.pnlPct >= 0 ? "+" : "−"}${Math.abs(m.pnlPct).toFixed(1)}%` : "Sell";
+          const ty = isBuy ? y(c.low) + 14 : y(c.high) - 26;
+          const color = isBuy ? "#3b82f6" : "#ff4d7a";
+          return (
+            <g key={`${m.candleIndex}-${i}`}>
+              <rect x={x(local) - 21} y={ty} width="42" height="15" rx="3" fill={color} />
+              <text x={x(local)} y={ty + 11} textAnchor="middle" className="chart-marker">
+                {label}
+              </text>
+            </g>
+          );
+        })}
+
+      {[0, 0.33, 0.66, 1].map((p, i) => {
+        const idx = Math.min(candles.length - 1, Math.round(p * (candles.length - 1)));
+        return (
+          <text key={i} x={x(idx)} y={H - 6} textAnchor="middle" className="chart-axis">
+            {fmtTime(offset + idx)}
+          </text>
+        );
+      })}
+    </svg>
+  );
+}
+
+/* ------------------------------------------------------------- dashboard */
+
+const SPEEDS = [1, 2, 4] as const;
+
+export default function AstraDashboard() {
+  const [tokens, setTokens] = useState<MemeToken[]>(createInitialTokens);
+  const [account, setAccount] = useState<PaperAccount>(() => createInitialAccount(createInitialTokens()));
+  const [positions, setPositions] = useState<Position[]>(() => account.positions);
+  const [log, setLog] = useState<LogLine[]>(createInitialLog);
+  const [markers, setMarkers] = useState<TradeMarker[]>([
+    { tokenId: "chompy", side: "BUY", candleIndex: 72 },
+    { tokenId: "chompy", side: "BUY", candleIndex: 88 },
+  ]);
+  const [focusId, setFocusId] = useState("dizzle");
+  const [running, setRunning] = useState(true);
+  const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>(1);
+  const [tick, setTick] = useState(0);
+  const [rotation, setRotation] = useState(0);
+  const [pairsScanned, setPairsScanned] = useState(181);
+  const [signalsPerSec, setSignalsPerSec] = useState(66);
+  const [passed, setPassed] = useState(8);
+  const [blocked, setBlocked] = useState(6);
+  const [now, setNow] = useState(() => new Date());
+
+  const logIdRef = useRef(100);
+  const userFocusUntilRef = useRef(0);
+  const lastBuyTickRef = useRef(-99);
+  const prevVerdictRef = useRef<string>("BLOCK");
+  const logBoxRef = useRef<HTMLDivElement>(null);
+
+  /* clock */
+  useEffect(() => {
+    const id = setInterval(() => setNow(new Date()), 1000);
+    return () => clearInterval(id);
+  }, []);
+
+  /* autoscroll terminal */
+  useEffect(() => {
+    const el = logBoxRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [log]);
+
+  const pushLog = (lines: LogLine[]) => {
+    setLog((prev) => [...prev, ...lines].slice(-140));
+  };
+
+  const timeLabel = (d = new Date()) =>
+    d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+  const doTick = () => {
+    const next = stepTokens(tokens);
+    const t = tick + 1;
+    setTick(t);
+    setTokens(next);
+    setRotation((r) => (r + 1.1) % 360);
+    setPairsScanned((p) => p + Math.floor(Math.random() * 4));
+    setSignalsPerSec((s) => Math.max(18, Math.min(96, Math.round(s * 0.7 + Math.random() * 40))));
+
+    let focus = focusId;
+    if (t > userFocusUntilRef.current && t % 10 === 0) {
+      const idx = next.findIndex((tk) => tk.id === focusId);
+      focus = next[(idx + 1) % next.length].id;
+      setFocusId(focus);
+    }
+    const focused = next.find((tk) => tk.id === focus) ?? next[0];
+    const verdict = evaluateToken(focused);
+    const newLines: LogLine[] = [];
+    const newMarkers: TradeMarker[] = [];
+    const stamp = () => timeLabel();
+    const makeLine = (action: LogLine["action"], token: string, detail: string): LogLine => ({
+      id: ++logIdRef.current,
+      time: stamp(),
+      action,
+      token,
+      detail,
+    });
+
+    /* ---- account: exits first, then entry on a fresh BUY verdict ---- */
+    let cash = account.cash;
+    let { trades, wins, bestTrade } = account;
+    const openPositions: Position[] = [];
+
+    for (const pos of positions) {
+      const token = next.find((tk) => tk.id === pos.tokenId);
+      if (!token) continue;
+      const pnlPct = ((token.price - pos.entryPrice) / pos.entryPrice) * 100;
+      const pnlUsd = token.price * pos.quantity - pos.cost;
+      const age = t - pos.openedTick;
+      let reason: string | null = null;
+      if (pnlPct >= 12) reason = "take profit +12%";
+      else if (pnlPct <= -8) reason = "stop loss −8%";
+      else if (token.momentum < -0.55 && consensusOf(token) < 0.5) reason = "momentum fading · out";
+      else if (age >= 45) reason = "time stop";
+
+      if (reason) {
+        cash += token.price * pos.quantity;
+        trades += 1;
+        if (pnlUsd > 0) wins += 1;
+        bestTrade = Math.max(bestTrade, pnlUsd);
+        newMarkers.push({ tokenId: token.id, side: "SELL", candleIndex: token.candles.length - 1, pnlPct });
+        newLines.push(
+          makeLine("SELL", token.name, `${pnlUsd >= 0 ? "+" : "−"}$${Math.abs(pnlUsd).toFixed(2)} · ${reason}`),
+        );
+      } else {
+        openPositions.push(pos);
+      }
+    }
+
+    const equityBeforeEntry = cash + openPositions.reduce((sum, p) => {
+      const tk = next.find((x) => x.id === p.tokenId);
+      return sum + (tk ? tk.price * p.quantity : p.cost);
+    }, 0);
+
+    if (
+      verdict.kind === "BUY" &&
+      !openPositions.some((p) => p.tokenId === focused.id) &&
+      cash >= 4 &&
+      t - lastBuyTickRef.current >= 6 &&
+      openPositions.length < 3
+    ) {
+      const cost = Math.min(cash * 0.5, equityBeforeEntry * 0.5);
+      if (cost >= 3) {
+        const position: Position = {
+          tokenId: focused.id,
+          quantity: cost / focused.price,
+          entryPrice: focused.price,
+          sizePct: Math.round((cost / Math.max(equityBeforeEntry, 1)) * 100),
+          cost,
+          openedTick: t,
+        };
+        openPositions.push(position);
+        cash -= cost;
+        lastBuyTickRef.current = t;
+        newMarkers.push({ tokenId: focused.id, side: "BUY", candleIndex: focused.candles.length - 1 });
+        newLines.push(makeLine("BUY", focused.name, `size ${position.sizePct}% · ${verdict.agreeCount} agents agree`));
+        setPassed((p) => p + 1);
+      }
+    } else if (verdict.kind === "BUY") {
+      setPassed((p) => p + 1);
+    }
+
+    if (verdict.kind === "BLOCK" && prevVerdictRef.current !== "BLOCK") {
+      newLines.push(makeLine("BLOCK", focused.name, verdict.detail));
+      setBlocked((b) => b + 1);
+    }
+    prevVerdictRef.current = verdict.kind;
+
+    setAccount({ ...account, cash, trades, wins, bestTrade, positions: openPositions });
+    setPositions(openPositions);
+
+    /* ---- ambient chatter so the terminal always feels alive ---- */
+    if (newLines.length === 0 && t % 4 === 0) {
+      const token = next[Math.floor(Math.random() * next.length)];
+      const ambient = ambientLogLine(token);
+      newLines.push(makeLine(ambient.action, ambient.token, ambient.detail));
+    }
+
+    if (newMarkers.length) setMarkers((m) => [...m, ...newMarkers].slice(-60));
+    if (newLines.length) pushLog(newLines);
+  };
+
+  useEffect(() => {
+    if (!running) return;
+    const id = setInterval(doTick, 950 / speed);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, speed, tokens, account, positions, focusId, tick]);
+
+  const reset = () => {
+    const fresh = createInitialTokens();
+    const freshAccount = createInitialAccount(fresh);
+    setTokens(fresh);
+    setAccount(freshAccount);
+    setPositions(freshAccount.positions);
+    setLog(createInitialLog());
+    setMarkers([
+      { tokenId: "chompy", side: "BUY", candleIndex: 72 },
+      { tokenId: "chompy", side: "BUY", candleIndex: 88 },
+    ]);
+    setFocusId("dizzle");
+    setTick(0);
+    setRotation(0);
+    setPairsScanned(181);
+    setSignalsPerSec(66);
+    setPassed(8);
+    setBlocked(6);
+    lastBuyTickRef.current = -99;
+    prevVerdictRef.current = "BLOCK";
+    userFocusUntilRef.current = 0;
+    setRunning(true);
+  };
+
+  const focusToken = (id: string) => {
+    setFocusId(id);
+    userFocusUntilRef.current = tick + 12;
+    prevVerdictRef.current = "";
+  };
+
+  /* ---------------------------------------------------------- derived UI */
+
+  const focused = tokens.find((t) => t.id === focusId) ?? tokens[0];
+  const verdict = evaluateToken(focused);
+  const equity = useMemo(
+    () =>
+      account.cash +
+      positions.reduce((sum, p) => {
+        const tk = tokens.find((x) => x.id === p.tokenId);
+        return sum + (tk ? tk.price * p.quantity : p.cost);
+      }, 0),
+    [account.cash, positions, tokens],
+  );
+  const growth = equity / account.startCapital;
+  const winRate = account.trades > 0 ? (account.wins / account.trades) * 100 : 0;
+  const mainPosition = positions[0];
+  const mainToken = mainPosition ? tokens.find((t) => t.id === mainPosition.tokenId) : undefined;
+  const mainPnlPct =
+    mainPosition && mainToken ? ((mainToken.price - mainPosition.entryPrice) / mainPosition.entryPrice) * 100 : 0;
+
+  const monthDay = now.toLocaleDateString("en-US", { month: "short", day: "2-digit" });
+  const clock = now.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const chartChange =
+    focused.candles.length > 24
+      ? ((focused.price - focused.candles[focused.candles.length - 24].close) /
+          focused.candles[focused.candles.length - 24].close) *
+        100
+      : focused.tickChangePct;
+
+  return (
+    <div className="astra-root">
+      {/* -------------------------------------------------------- header */}
+      <header className="astra-header">
+        <div className="astra-brand">
+          <div className="astra-logo-box">
+            <KnotLogo size={30} />
+          </div>
+          <div>
+            <div className="astra-title">
+              ChatGPT Astra 6.3 <span>Trading Desk</span>
+            </div>
+            <div className="astra-subtitle">
+              <i className="live-dot" /> {monthDay} {clock} · live session · fresh memes · spot
+            </div>
+          </div>
+        </div>
+
+        <div className="astra-header-right">
+          <div className="astra-controls">
+            <button
+              className="astra-control-btn"
+              onClick={() => setRunning((r) => !r)}
+              aria-label={running ? "Pause engine" : "Run engine"}
+              title={running ? "Pause" : "Run"}
+            >
+              {running ? <PauseIcon /> : <PlayIcon />}
+              <span>{running ? "Pause" : "Run"}</span>
+            </button>
+            <div className="astra-speed" role="group" aria-label="Simulation speed">
+              {SPEEDS.map((s) => (
+                <button
+                  key={s}
+                  className={speed === s ? "active" : ""}
+                  onClick={() => setSpeed(s)}
+                  aria-pressed={speed === s}
+                >
+                  {s}×
+                </button>
+              ))}
+            </div>
+            <button className="astra-control-btn" onClick={reset} title="Reset demo to $30" aria-label="Reset demo">
+              <ResetIcon />
+              <span>Reset</span>
+            </button>
+          </div>
+
+          <div className="astra-balance">
+            <div className="astra-balance-label">BALANCE</div>
+            <div className="astra-balance-value">{fmtUsd(equity)}</div>
+            <div className="astra-balance-sub">
+              {growth.toFixed(1)}× from ${SESSION.startCapital} · {account.trades} trades · {account.wins}W/
+              {account.trades - account.wins}L
+            </div>
+          </div>
+        </div>
+      </header>
+
+      {/* ------------------------------------------------------- wheel panel */}
+      <section className="astra-panel astra-wheel-panel">
+        <div className="astra-wheel-left">
+          <div className="astra-panel-caption">ASTRA WHEEL · 10 AGENTS · {tokens.length} FRESH MEMES</div>
+
+          <div className="astra-stat">
+            <span className="astra-stat-label">PAIRS SCANNED</span>
+            <span className="astra-stat-value">{pairsScanned}</span>
+          </div>
+          <div className="astra-stat">
+            <span className="astra-stat-label">SIGNALS / SEC</span>
+            <span className="astra-stat-value">{signalsPerSec}</span>
+          </div>
+          <div className="astra-stat">
+            <span className="astra-stat-label">PASSED</span>
+            <span className="astra-stat-value green">{passed}</span>
+          </div>
+          <div className="astra-stat">
+            <span className="astra-stat-label">BLOCKED</span>
+            <span className="astra-stat-value red">{blocked}</span>
+          </div>
+          <div className="astra-stat">
+            <span className="astra-stat-label">CONSENSUS</span>
+            <span className="astra-stat-value amber">{verdict.consensus.toFixed(2)}</span>
+          </div>
+
+          <div className="astra-transmitting">
+            <div className="astra-transmitting-label">{running ? "TRANSMITTING" : "PAUSED"}</div>
+            <div className="astra-transmitting-main">
+              RUG CHECK <span>score {focused.agentScores[1].toFixed(2)}</span>
+            </div>
+            <div className="astra-transmitting-sub">
+              {focused.name} · liq {fmtUsd(focused.liquidity)} · holders {focused.holders.toLocaleString("en-US")}
+            </div>
+          </div>
+        </div>
+
+        <div className="astra-wheel-center">
+          <div className="astra-wheel" aria-label="Token wheel">
+            <div className="astra-wheel-ring ring-a" />
+            <div className="astra-wheel-ring ring-b" />
+            <div className="astra-wheel-ring ring-c" />
+
+            {tokens.map((token, i) => {
+              const angle = ((i * 360) / tokens.length + rotation) * (Math.PI / 180);
+              const left = 50 + 41 * Math.cos(angle);
+              const top = 50 + 41 * Math.sin(angle);
+              const isFocus = token.id === focusId;
+              const hasPosition = positions.some((p) => p.tokenId === token.id);
+              return (
+                <button
+                  key={token.id}
+                  className={`astra-node ${isFocus ? "focused" : ""}`}
+                  style={{ left: `${left}%`, top: `${top}%` }}
+                  onClick={() => focusToken(token.id)}
+                  aria-label={`Focus ${token.name}, price ${fmtPrice(token.price)}`}
+                  title={`${token.name} · ${fmtPrice(token.price)} · vol ${fmtCompact(token.volume24h)}`}
+                >
+                  <span
+                    className="astra-node-bubble"
+                    style={{
+                      background: token.color,
+                      transform: `translate(-50%, -50%) rotate(${-rotation}deg)`,
+                    }}
+                  >
+                    {token.short}
+                    {hasPosition && <i className="astra-node-pos" />}
+                  </span>
+                  <span
+                    className="astra-node-label"
+                    style={{ transform: `translate(-50%, 0) rotate(${-rotation}deg)` }}
+                  >
+                    <b>{token.name}</b>
+                    <small className={token.tickChangePct >= 0 ? "up" : "down"}>
+                      {token.tickChangePct >= 0 ? "+" : ""}
+                      {token.tickChangePct.toFixed(1)}%
+                    </small>
+                  </span>
+                </button>
+              );
+            })}
+
+            <div className="astra-wheel-core">
+              <KnotLogo size={64} />
+            </div>
+          </div>
+
+          <div className="astra-agents" aria-label="Agent votes for the focused token">
+            {AGENTS.map((agent, i) => {
+              const score = focused.agentScores[i];
+              const cls = score >= 0.62 ? "ok" : score >= 0.45 ? "mid" : "bad";
+              return (
+                <span key={agent.id} className={`astra-agent ${cls}`} title={`${agent.label}: ${score.toFixed(2)}`}>
+                  <i />
+                  {agent.short}
+                </span>
+              );
+            })}
+          </div>
+          <div className="astra-wheel-hint">Клик по токену — фокус на него · колесо крутится, агенты голосуют</div>
+        </div>
+
+        <div className="astra-wheel-right">
+          <div className="astra-spinning">
+            <i className={running ? "spin-dot" : ""} /> {running ? "spinning" : "paused"}
+          </div>
+          <div className="astra-panel-caption">ASTRA VERDICT</div>
+
+          <div className={`astra-verdict-pill verdict-${verdict.kind.toLowerCase()}`}>{verdict.kind}</div>
+          <div className="astra-verdict-reason">{verdict.reason}</div>
+          <div className="astra-verdict-detail">{verdict.detail}</div>
+
+          {mainPosition && mainToken ? (
+            <div className="astra-position-card">
+              <div className="astra-position-label">POSITION</div>
+              <div className="astra-position-token" style={{ color: mainToken.color }}>
+                ● {mainToken.name}
+              </div>
+              <div className="astra-position-rows">
+                <span>entry</span>
+                <b>{fmtPrice(mainPosition.entryPrice)}</b>
+                <span>size</span>
+                <b>{mainPosition.sizePct}%</b>
+                <span>now</span>
+                <b className={mainPnlPct >= 0 ? "green" : "red"}>
+                  {mainPnlPct >= 0 ? "+" : "−"}
+                  {Math.abs(mainPnlPct).toFixed(1)}%
+                </b>
+                <span>price</span>
+                <b>{fmtPrice(mainToken.price)}</b>
+              </div>
+              <div className="astra-position-bar">
+                <i
+                  className={mainPnlPct < 0 ? "neg" : ""}
+                  style={{ width: `${Math.max(2, Math.min(100, ((mainPnlPct + 8) / 20) * 100))}%` }}
+                />
+              </div>
+              <div className="astra-position-foot">
+                <span>TP +12%</span>
+                <span>SL −8%</span>
+              </div>
+            </div>
+          ) : (
+            <div className="astra-position-card empty">
+              <div className="astra-position-label">POSITION</div>
+              <div className="astra-position-empty">
+                Нет открытой позиции.
+                <br />
+                Жду BUY при consensus ≥ 0.78.
+              </div>
+            </div>
+          )}
+
+          <div className="astra-session-stats">
+            <div>
+              <span>win rate</span>
+              <b>{winRate.toFixed(0)}%</b>
+            </div>
+            <div>
+              <span>best trade</span>
+              <b>+{fmtUsd(account.bestTrade)}</b>
+            </div>
+            <div>
+              <span>growth</span>
+              <b>{growth.toFixed(1)}×</b>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* ------------------------------------------------------- bottom row */}
+      <section className="astra-bottom">
+        <div className="astra-panel astra-chart-panel">
+          <div className="astra-chart-head">
+            <span className="astra-chart-pair">
+              <i style={{ background: focused.color }} /> {focused.name.replace("$", "")}/SOL
+            </span>
+            <span className="astra-chart-meta">1m · SPOT</span>
+            <span className="astra-chart-last">
+              last <b>{fmtPrice(focused.price)}</b>{" "}
+              <span className={chartChange >= 0 ? "up" : "down"}>
+                {chartChange >= 0 ? "+" : "−"}
+                {Math.abs(chartChange).toFixed(2)}%
+              </span>
+            </span>
+            <span className="astra-chart-vol">vol ${fmtCompact(focused.volume24h)}</span>
+          </div>
+          <CandleChart token={focused} markers={markers} nowMs={now.getTime()} />
+        </div>
+
+        <div className="astra-panel astra-log-panel">
+          <div className="astra-log-head">
+            <span>
+              <b>$</b> tail -f wheel.log
+            </span>
+            <span>{log.length} lines</span>
+          </div>
+          <div className="astra-log" ref={logBoxRef} aria-live="off">
+            {log.map((line) => (
+              <div key={line.id} className="astra-log-line">
+                <span className="astra-log-time">{line.time.slice(0, 5)}</span>
+                <span className={`astra-log-action act-${line.action.toLowerCase()}`}>{line.action}</span>
+                <span className="astra-log-token">{line.token}</span>
+                <span className="astra-log-detail">{line.detail}</span>
+              </div>
+            ))}
+          </div>
+          <div className="astra-log-foot">
+            <span className={running ? "on" : ""}>● {running ? "LIVE" : "PAUSED"}</span>
+            <span>tick #{tick}</span>
+            <span>paper · no real orders</span>
+          </div>
+        </div>
+      </section>
+
+      <footer className="astra-footer">
+        Astra Trading Desk — демонстрационный paper-интерфейс: портфель виртуальный, ордера никуда не отправляются.
+        Свежие мемкоины — экстремальный риск: большинство токенов умирает за минуты. Это не финансовая рекомендация.
+      </footer>
+    </div>
+  );
+}
