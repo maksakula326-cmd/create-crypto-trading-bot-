@@ -25,6 +25,16 @@ export interface AgentDef {
 
 export interface MemeToken {
   id: string;
+  /** "sim" = synthetic demo prices, "live" = real DexScreener prices */
+  source: "sim" | "live";
+  /** Solana mint address (live tokens only) */
+  mint?: string;
+  /** Total buy+sell txns in 24h (live tokens only; DexScreener has no holders) */
+  txns24h?: number;
+  /** Pair age in days (live tokens only) */
+  ageDays?: number;
+  /** DexScreener pair URL (live tokens only) */
+  url?: string;
   /** Display name, e.g. "$CHOMPY" */
   name: string;
   /** Two-letter bubble label, e.g. "CH" */
@@ -197,6 +207,7 @@ export function createInitialTokens(): MemeToken[] {
     const candles = buildHistory(seed);
     return {
       id: seed.id,
+      source: "sim" as const,
       name: seed.name,
       short: seed.short,
       color: seed.color,
@@ -442,4 +453,167 @@ export function fmtCompact(value: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(2)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
   return value.toFixed(0);
+}
+
+/* ---------------------------------------------------------- live Dex data */
+
+/**
+ * Normalised metrics for one real Solana token, mapped from the public
+ * DexScreener API by src/lib/dexscreener.ts. Prices are real; execution
+ * on the desk stays paper-only.
+ */
+export interface LiveMetrics {
+  mint: string;
+  symbol: string;
+  tokenName: string;
+  price: number;
+  volume24h: number;
+  volumeH1: number;
+  liquidityUsd: number;
+  changeM5: number;
+  changeH1: number;
+  changeH24: number;
+  buysH1: number;
+  sellsH1: number;
+  buys24: number;
+  sells24: number;
+  createdAt: number | null;
+  url: string;
+}
+
+const LIVE_PALETTE = ["#ff8a3d", "#ff4d6d", "#2fe6a8", "#4da3ff", "#a06bff", "#ffe14d", "#ff6ba9", "#39d0ff"];
+
+function ageDaysOf(createdAt: number | null): number | undefined {
+  if (!createdAt) return undefined;
+  return Math.max(0, Math.floor((Date.now() - createdAt) / 86_400_000));
+}
+
+/**
+ * Agent scores derived from real market metrics. The Rug Check score is a
+ * liquidity + pair-age heuristic (deep liquidity and an older pair are
+ * harder to pull), NOT a safety guarantee — fresh memes can go to zero
+ * in seconds regardless of any score.
+ */
+export function liveAgentScores(m: LiveMetrics): number[] {
+  const txnsH1 = m.buysH1 + m.sellsH1;
+  const txns24 = m.buys24 + m.sells24;
+  const buyRatioH1 = txnsH1 > 0 ? m.buysH1 / txnsH1 : 0.5;
+  const buyRatio24 = txns24 > 0 ? m.buys24 / txns24 : 0.5;
+  const age = ageDaysOf(m.createdAt) ?? 0;
+
+  let rug = 0.38;
+  if (m.liquidityUsd >= 250_000) rug = 0.92;
+  else if (m.liquidityUsd >= 100_000) rug = 0.85;
+  else if (m.liquidityUsd >= 50_000) rug = 0.74;
+  else if (m.liquidityUsd >= 25_000) rug = 0.62;
+  else if (m.liquidityUsd >= 10_000) rug = 0.5;
+  if (age >= 30) rug += 0.05;
+  else if (age >= 7) rug += 0.03;
+
+  const spike = m.volume24h > 0 ? (m.volumeH1 * 24) / m.volume24h : 1;
+
+  return [
+    clamp01(0.25 + Math.min(0.55, m.volume24h / 3_000_000) + Math.min(0.2, Math.abs(m.changeH1) / 100)),
+    clamp01(rug), // RUG
+    clamp01(0.3 + buyRatioH1 * 0.65), // HOLD (buy/sell pressure)
+    clamp01(0.5 + m.changeH1 / 30), // MOM
+    clamp01(0.2 + Math.min(0.72, m.liquidityUsd / 300_000)), // LIQ
+    clamp01(0.25 + Math.min(0.6, spike * 0.45)), // SOC (volume spike)
+    clamp01(0.35 + buyRatioH1 * 0.45 + Math.min(0.2, Math.abs(m.changeM5) / 40)), // WHALE
+    clamp01(0.5 + m.changeH24 / 60), // PATTERN
+    clamp01(0.85 - Math.min(30, Math.abs(m.changeH1)) / 60), // RISK (calm = safer)
+    clamp01(0.3 + buyRatio24 * 0.65), // SENT
+  ];
+}
+
+function hashSeed(text: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.abs(h) % 100_000;
+}
+
+/** Build wheel tokens from real DexScreener metrics, candles seeded to end at the real price. */
+export function createLiveTokens(list: LiveMetrics[]): MemeToken[] {
+  return list.map((m, i) => {
+    const symbol = (m.symbol || "?").toUpperCase();
+    const volatility = Math.max(0.02, Math.min(0.12, Math.abs(m.changeH1) / 200 + 0.03));
+    const candles = buildHistory({
+      id: m.mint,
+      name: `$${symbol}`,
+      short: symbol.slice(0, 2),
+      color: LIVE_PALETTE[i % LIVE_PALETTE.length],
+      price: m.price,
+      holders: m.buys24 + m.sells24,
+      volume24h: m.volume24h,
+      liquidity: m.liquidityUsd,
+      rugScore: liveAgentScores(m)[RUG_AGENT],
+      volatility,
+      bias: m.changeH1 / 2400,
+      pathFirst: -0.004,
+      pathSecond: m.changeH24 >= 0 ? 0.01 : -0.008,
+      seed: hashSeed(m.mint) + 1,
+    });
+    const age = ageDaysOf(m.createdAt);
+    return {
+      id: m.mint,
+      source: "live" as const,
+      mint: m.mint,
+      name: `$${symbol}`,
+      short: symbol.slice(0, 2) || "??",
+      color: LIVE_PALETTE[i % LIVE_PALETTE.length],
+      price: m.price,
+      tickChangePct: m.changeM5,
+      momentum: Math.max(-1, Math.min(1, m.changeH1 / 25)),
+      holders: m.buys24 + m.sells24,
+      txns24h: m.buys24 + m.sells24,
+      ageDays: age,
+      url: m.url,
+      volume24h: m.volume24h,
+      liquidity: m.liquidityUsd,
+      rugScore: liveAgentScores(m)[RUG_AGENT],
+      volatility,
+      bias: m.changeH1 / 2400,
+      ath: Math.max(m.price, ...candles.map((c) => c.high)),
+      hype: clamp01(m.volume24h > 0 ? (m.volumeH1 * 24) / m.volume24h : 0.5),
+      agentScores: liveAgentScores(m),
+      candles,
+    } as MemeToken;
+  });
+}
+
+/** Fold a fresh poll into an existing live token: new candle, blended agent scores. */
+export function applyLiveMetrics(token: MemeToken, m: LiveMetrics): MemeToken {
+  const targets = liveAgentScores(m);
+  const prevPrice = token.price;
+  const tickChangePct = prevPrice > 0 ? ((m.price - prevPrice) / prevPrice) * 100 : m.changeM5;
+  const prevCandle = token.candles[token.candles.length - 1];
+  const open = prevCandle ? prevCandle.close : m.price;
+  const candle: Candle = {
+    open,
+    high: Math.max(open, m.price) * 1.004,
+    low: Math.min(open, m.price) * 0.996,
+    close: m.price,
+    volume: 0.4 + Math.abs(tickChangePct) * 0.4 + Math.random() * 0.4,
+  };
+  const momentum = Math.max(-1, Math.min(1, token.momentum * 0.5 + m.changeH1 / 50 + tickChangePct / 8));
+  return {
+    ...token,
+    source: "live" as const,
+    mint: m.mint,
+    price: m.price,
+    tickChangePct,
+    momentum,
+    volume24h: m.volume24h,
+    liquidity: m.liquidityUsd,
+    rugScore: targets[RUG_AGENT],
+    txns24h: m.buys24 + m.sells24,
+    ageDays: ageDaysOf(m.createdAt),
+    url: m.url,
+    ath: Math.max(token.ath, candle.high),
+    agentScores: token.agentScores.map((score, i) => clamp01(score + (targets[i] - score) * 0.55)),
+    candles: [...token.candles.slice(-119), candle],
+  };
 }

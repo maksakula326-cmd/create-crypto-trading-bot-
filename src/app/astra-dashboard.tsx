@@ -5,21 +5,25 @@ import {
   AGENTS,
   SESSION,
   ambientLogLine,
+  applyLiveMetrics,
   consensusOf,
   createInitialAccount,
   createInitialLog,
   createInitialTokens,
+  createLiveTokens,
   evaluateToken,
   fmtCompact,
   fmtPrice,
   fmtUsd,
   stepTokens,
+  type LiveMetrics,
   type LogLine,
   type MemeToken,
   type PaperAccount,
   type Position,
   type TradeMarker,
 } from "@/lib/astra-engine";
+import { fetchLivePairs } from "@/lib/dexscreener";
 
 /* ------------------------------------------------------------------ logo */
 
@@ -219,8 +223,13 @@ export default function AstraDashboard() {
   const [passed, setPassed] = useState(8);
   const [blocked, setBlocked] = useState(6);
   const [now, setNow] = useState(() => new Date());
+  const [mode, setMode] = useState<"sim" | "live">("sim");
+  const [lastPoll, setLastPoll] = useState<Date | null>(null);
 
   const logIdRef = useRef(100);
+  const modeRef = useRef<"sim" | "live">("sim");
+  const userToggledRef = useRef(false);
+  const livePairsRef = useRef<LiveMetrics[]>([]);
   const userFocusUntilRef = useRef(0);
   const lastBuyTickRef = useRef(-99);
   const prevVerdictRef = useRef<string>("BLOCK");
@@ -231,6 +240,19 @@ export default function AstraDashboard() {
     const id = setInterval(() => setNow(new Date()), 1000);
     return () => clearInterval(id);
   }, []);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  /* fire-and-forget Telegram alert (server route is a no-op unless configured) */
+  const alertTrade = (action: string, token: string, detail: string) => {
+    fetch("/api/telegram-alert", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action, token, detail }),
+    }).catch(() => undefined);
+  };
 
   /* autoscroll terminal */
   useEffect(() => {
@@ -246,7 +268,7 @@ export default function AstraDashboard() {
     d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
   const doTick = () => {
-    const next = stepTokens(tokens);
+    const next = mode === "live" ? tokens : stepTokens(tokens);
     const t = tick + 1;
     setTick(t);
     setTokens(next);
@@ -354,7 +376,14 @@ export default function AstraDashboard() {
     }
 
     if (newMarkers.length) setMarkers((m) => [...m, ...newMarkers].slice(-60));
-    if (newLines.length) pushLog(newLines);
+    if (newLines.length) {
+      pushLog(newLines);
+      for (const line of newLines) {
+        if (line.action === "BUY" || line.action === "SELL") {
+          alertTrade(line.action, line.token, line.detail);
+        }
+      }
+    }
   };
 
   useEffect(() => {
@@ -364,7 +393,101 @@ export default function AstraDashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [running, speed, tokens, account, positions, focusId, tick]);
 
-  const reset = () => {
+  /* ---------------------------------------------------------- live mode */
+
+  const startLiveSession = (pairs: LiveMetrics[]) => {
+    const liveTokens = createLiveTokens(pairs);
+    setTokens(liveTokens);
+    setAccount({ cash: 30, startCapital: 30, trades: 0, wins: 0, bestTrade: 0, positions: [] });
+    setPositions([]);
+    setMarkers([]);
+    setFocusId(liveTokens[0].id);
+    setTick(0);
+    setRotation(0);
+    setPairsScanned(320);
+    setPassed(0);
+    setBlocked(0);
+    lastBuyTickRef.current = -99;
+    prevVerdictRef.current = "";
+    userFocusUntilRef.current = 0;
+    const stamp = timeLabel();
+    setLog([
+      { id: ++logIdRef.current, time: stamp, action: "SYS", token: "DEX", detail: "LIVE prices via DexScreener · paper execution $30" },
+      { id: ++logIdRef.current, time: stamp, action: "SYS", token: "RUG", detail: "rug score = liquidity/age heuristic, not a guarantee" },
+    ]);
+    setMode("live");
+    modeRef.current = "live";
+    setLastPoll(new Date());
+  };
+
+  const pollLive = async (adopt: boolean) => {
+    try {
+      const pairs = await fetchLivePairs();
+      livePairsRef.current = pairs;
+      setLastPoll(new Date());
+      if (adopt) {
+        startLiveSession(pairs);
+        return;
+      }
+      if (modeRef.current === "live") {
+        setTokens((prev) =>
+          prev.map((tok) => {
+            const m = pairs.find((p) => p.mint === tok.mint);
+            return m ? applyLiveMetrics(tok, m) : tok;
+          }),
+        );
+      }
+    } catch {
+      // Offline / API down: keep last known prices (or stay in SIM on first load).
+    }
+  };
+
+  /* auto-detect real prices once on load; poll every 12s while LIVE */
+  useEffect(() => {
+    if (!userToggledRef.current) void pollLive(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "live") return;
+    const id = setInterval(() => {
+      void pollLive(false);
+    }, 12_000);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
+
+  const switchToLive = async () => {
+    userToggledRef.current = true;
+    setMode("live");
+    modeRef.current = "live";
+    try {
+      const pairs = await fetchLivePairs();
+      livePairsRef.current = pairs;
+      startLiveSession(pairs);
+    } catch {
+      setMode("sim");
+      modeRef.current = "sim";
+      pushLog([
+        {
+          id: ++logIdRef.current,
+          time: timeLabel(),
+          action: "SYS",
+          token: "—",
+          detail: "LIVE недоступен (нет сети/API) — остался SIM",
+        },
+      ]);
+    }
+  };
+
+  const switchToSim = () => {
+    userToggledRef.current = true;
+    setMode("sim");
+    modeRef.current = "sim";
+    resetSim();
+  };
+
+  const resetSim = () => {
     const fresh = createInitialTokens();
     const freshAccount = createInitialAccount(fresh);
     setTokens(fresh);
@@ -386,6 +509,15 @@ export default function AstraDashboard() {
     prevVerdictRef.current = "BLOCK";
     userFocusUntilRef.current = 0;
     setRunning(true);
+  };
+
+  const reset = () => {
+    if (modeRef.current === "live" && livePairsRef.current.length >= 2) {
+      startLiveSession(livePairsRef.current);
+      setRunning(true);
+    } else {
+      resetSim();
+    }
   };
 
   const focusToken = (id: string) => {
@@ -436,7 +568,11 @@ export default function AstraDashboard() {
               ChatGPT Astra 6.3 <span>Trading Desk</span>
             </div>
             <div className="astra-subtitle">
-              <i className="live-dot" /> {monthDay} {clock} · live session · fresh memes · spot
+              <i className={`live-dot${mode === "live" ? "" : " amber"}`} />
+              {monthDay} {clock} ·{" "}
+              {mode === "live"
+                ? `LIVE · DexScreener${lastPoll ? ` · обновлено ${lastPoll.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" })}` : ""} · fresh memes · spot`
+                : "live session · fresh memes · spot · цены демо (SIM)"}
             </div>
           </div>
         </div>
@@ -452,6 +588,14 @@ export default function AstraDashboard() {
               {running ? <PauseIcon /> : <PlayIcon />}
               <span>{running ? "Pause" : "Run"}</span>
             </button>
+            <div className="astra-speed" role="group" aria-label="Data source: simulation or live DexScreener prices">
+              <button className={mode === "sim" ? "active" : ""} onClick={switchToSim} aria-pressed={mode === "sim"}>
+                SIM
+              </button>
+              <button className={mode === "live" ? "active live" : ""} onClick={() => void switchToLive()} aria-pressed={mode === "live"}>
+                LIVE
+              </button>
+            </div>
             <div className="astra-speed" role="group" aria-label="Simulation speed">
               {SPEEDS.map((s) => (
                 <button
@@ -513,7 +657,9 @@ export default function AstraDashboard() {
               RUG CHECK <span>score {focused.agentScores[1].toFixed(2)}</span>
             </div>
             <div className="astra-transmitting-sub">
-              {focused.name} · liq {fmtUsd(focused.liquidity)} · holders {focused.holders.toLocaleString("en-US")}
+              {focused.source === "live"
+                ? `${focused.name} · liq ${fmtUsd(focused.liquidity)} · txns24h ${(focused.txns24h ?? 0).toLocaleString("en-US")} · пара ${focused.ageDays ?? "—"}д`
+                : `${focused.name} · liq ${fmtUsd(focused.liquidity)} · holders ${focused.holders.toLocaleString("en-US")}`}
             </div>
           </div>
         </div>
@@ -658,7 +804,7 @@ export default function AstraDashboard() {
             <span className="astra-chart-pair">
               <i style={{ background: focused.color }} /> {focused.name.replace("$", "")}/SOL
             </span>
-            <span className="astra-chart-meta">1m · SPOT</span>
+            <span className="astra-chart-meta">{mode === "live" ? "DEX · SOLANA · LIVE" : "1m · SPOT"}</span>
             <span className="astra-chart-last">
               last <b>{fmtPrice(focused.price)}</b>{" "}
               <span className={chartChange >= 0 ? "up" : "down"}>
@@ -697,8 +843,10 @@ export default function AstraDashboard() {
       </section>
 
       <footer className="astra-footer">
-        Astra Trading Desk — демонстрационный paper-интерфейс: портфель виртуальный, ордера никуда не отправляются.
-        Свежие мемкоины — экстремальный риск: большинство токенов умирает за минуты. Это не финансовая рекомендация.
+        Astra Trading Desk — paper-интерфейс: портфель виртуальный, ордера никуда не отправляются, кошелёк не
+        подключается. В режиме LIVE цены настоящие (DexScreener, Solana), но rug score — лишь эвристика по
+        ликвидности и возрасту пары. Свежие мемкоины — экстремальный риск: большинство токенов умирает за минуты,
+        любой токен может упасть в ноль за секунды. Это не финансовая рекомендация.
       </footer>
     </div>
   );

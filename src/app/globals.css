@@ -83,7 +83,9 @@ button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; bord
   background: var(--green);
   box-shadow: 0 0 0 3px #2fe6a81f;
   animation: astra-pulse 1.8s ease-in-out infinite;
+  flex: none;
 }
+.live-dot.amber { background: var(--amber); box-shadow: 0 0 0 3px #ffb0201f; }
 
 @keyframes astra-pulse {
   0%, 100% { opacity: 1; }
@@ -119,6 +121,7 @@ button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; bord
   font-size: 12px; font-weight: 700;
 }
 .astra-speed button.active { background: #164e7a; color: #e0f2fe; }
+.astra-speed button.active.live { background: #065f46; color: #a7f3d0; }
 
 .astra-balance { text-align: right; min-width: 190px; }
 .astra-balance-label {
