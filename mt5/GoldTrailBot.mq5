@@ -3,7 +3,7 @@
 //|     Золото (XAUUSD), график M1: вход на импульсе + трейлинг-стоп |
 //+------------------------------------------------------------------+
 #property copyright   "GoldTrailBot"
-#property version     "1.10"
+#property version     "1.20"
 #property description "Советник для золота (XAUUSD), график M1."
 #property description "Входит на импульсе и подтягивает стоп-лосс вслед за ценой."
 #property description "Сначала проверьте на демо-счёте: прибыль не гарантирована."
@@ -341,7 +341,7 @@ bool UpdateDistances()
    if(BarsCalculated(g_atr)<=DAY_BARS || CopyBuffer(g_atr,0,1,1,candle)!=1 || candle[0]<=0.0)
       return(false);
    const double distance=CALM_CANDLES*candle[0];
-   SetDistances(distance,distance,AT_ONCE,distance);
+   SetDistances(distance,distance,AT_ONCE,1.0); // стоп при входе по волатильности, трейлинг $1
    return(true);
   }
 
