@@ -3,7 +3,7 @@
 //|     Золото (XAUUSD), график M1: вход на импульсе + трейлинг-стоп |
 //+------------------------------------------------------------------+
 #property copyright   "GoldTrailBot"
-#property version     "1.50"
+#property version     "1.60"
 #property description "Советник для золота (XAUUSD), график M1."
 #property description "Входит на импульсе и подтягивает стоп-лосс вслед за ценой."
 #property description "Сначала проверьте на демо-счёте: прибыль не гарантирована."
@@ -12,7 +12,8 @@ enum ENUM_BOT_MODE
   {
    BOT_CALM,     // Осторожный: по тренду, широкий стоп
    BOT_VIDEO1,   // Как видео 1: SMA(100), трейлинг $1
-   BOT_VIDEO2    // Как видео 2: BUY STOP и SELL STOP в $0.30
+   BOT_VIDEO2,   // Как видео 2: BUY STOP и SELL STOP в $0.30
+   BOT_ENGULF    // Поглощение + тренд SMA(10)
   };
 
 input group "Основное"
@@ -161,8 +162,10 @@ int OnInit()
       StringToUpper(symbol);
       if(StringFind(symbol,"XAU")<0 && StringFind(symbol,"GOLD")<0)
          Alert("GoldTrailBot настроен под золото (XAUUSD), а график - ",_Symbol,". Дистанции в долларах здесь не подойдут.");
-      if(InpMode!=BOT_CALM && AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL)
+      if((InpMode==BOT_VIDEO1 || InpMode==BOT_VIDEO2) && AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL)
          Alert("GoldTrailBot: режим «",g_set.name,"» на реальном счёте. В проверке на истории он терял деньги на спреде и комиссии.");
+      if(InpMode==BOT_ENGULF && AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_REAL)
+         Alert("GoldTrailBot: новый режим поглощения не проверен. Сначала используйте тестер и демо-счёт.");
       PrepareChart();
      }
    EventSetTimer(1);
@@ -239,7 +242,7 @@ void OnTick()
      }
    if(g_set.stopOrders)
       ManageStopOrders();
-   else if(InpMode==BOT_CALM)
+   else if(InpMode==BOT_CALM || InpMode==BOT_ENGULF)
      {
       // Старые ордера предыдущей версии сначала удаляем и ждём их исчезновения.
       if(g_extra.ticket!=0 || g_stops[0].ticket!=0 || g_stops[1].ticket!=0)
@@ -247,7 +250,7 @@ void OnTick()
          DeleteStops();
          return;
         }
-      if(g_tick.time>=g_marketNext)
+      if((InpMode==BOT_CALM || newBar) && g_tick.time>=g_marketNext)
          EnterOnCandle();
      }
    else if(newBar)
@@ -305,7 +308,7 @@ void ApplyMode()
         }
       else
         {
-         g_set.name="Осторожный";
+         g_set.name=(InpMode==BOT_ENGULF ? "Поглощение + тренд" : "Осторожный");
          g_set.stopOrders=false;
          g_set.byTrend=true;
          g_set.reverse=false;
@@ -335,7 +338,7 @@ void SetDistances(const double entry,const double stop,const double trailStart,c
 //+------------------------------------------------------------------+
 bool UpdateDistances()
   {
-   if(InpMode!=BOT_CALM)
+   if(InpMode!=BOT_CALM && InpMode!=BOT_ENGULF)
       return(true);
    double candle[1];
    if(BarsCalculated(g_atr)<=DAY_BARS || CopyBuffer(g_atr,0,1,1,candle)!=1 || candle[0]<=0.0)
@@ -557,14 +560,31 @@ void ManageStopOrders()
      }
   }
 
+// Две закрытые свечи M1: тело последней покрывает тело предыдущей.
+// Один общий край допустим, оба одинаковых края — нет. Фитили не учитываются.
+int EngulfingSignal()
+  {
+   const double o1=iOpen(_Symbol,PERIOD_M1,1), c1=iClose(_Symbol,PERIOD_M1,1);
+   const double o2=iOpen(_Symbol,PERIOD_M1,2), c2=iClose(_Symbol,PERIOD_M1,2);
+   if(o1<=0.0 || c1<=0.0 || o2<=0.0 || c2<=0.0)
+      return(0);
+   if(c2<o2 && c1>o1 && o1<=c2 && c1>=o2 && (o1<c2 || c1>o2))
+      return(1);
+   if(c2>o2 && c1<o1 && o1>=c2 && c1<=o2 && (o1>c2 || c1<o2))
+      return(-1);
+   return(0);
+  }
+
 //+------------------------------------------------------------------+
-//| Вход по рынку: по тренду, для Видео 1 также фильтр свечи          |
+//| Вход по рынку с фильтрами выбранного режима                     |
 //+------------------------------------------------------------------+
 void EnterOnCandle()
   {
    if(g_pos.ticket!=0 || !SpreadOk())
       return;
    if(g_trend==0)
+      return;
+   if(InpMode==BOT_ENGULF && EngulfingSignal()!=g_trend)
       return;
    if(InpMode==BOT_VIDEO1)
      {
