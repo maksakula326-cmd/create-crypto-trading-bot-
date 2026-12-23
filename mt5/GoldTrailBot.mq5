@@ -3,7 +3,7 @@
 //|     Золото (XAUUSD), график M1: вход на импульсе + трейлинг-стоп |
 //+------------------------------------------------------------------+
 #property copyright   "GoldTrailBot"
-#property version     "1.00"
+#property version     "1.10"
 #property description "Советник для золота (XAUUSD), график M1."
 #property description "Входит на импульсе и подтягивает стоп-лосс вслед за ценой."
 #property description "Сначала проверьте на демо-счёте: прибыль не гарантирована."
@@ -85,6 +85,7 @@ bool      g_ready=false;               // история загружена, т�
 bool      g_hedging=false;             // счёт разрешает встречные сделки
 bool      g_ui=true;                   // рисовать панель (в быстром тесте не нужна)
 double    g_tickSize=0.01;             // шаг цены
+datetime  g_marketNext=0;              // пауза после рыночного запроса до появления позиции
 datetime  g_bar=0;                     // текущая минутная свеча
 string    g_status="";                 // почему бот сейчас не входит (пусто = работает)
 
@@ -125,6 +126,7 @@ int OnInit()
 
 //--- при смене символа или настроек терминал не сбрасывает переменные сам
    g_bar=0;
+   g_marketNext=0;
    g_trend=0;
    g_ready=false;
    g_day=0;
@@ -237,9 +239,19 @@ void OnTick()
      }
    if(g_set.stopOrders)
       ManageStopOrders();
-   else
-      if(newBar)
+   else if(InpMode==BOT_CALM)
+     {
+      // Старые ордера предыдущей версии сначала удаляем и ждём их исчезновения.
+      if(g_extra.ticket!=0 || g_stops[0].ticket!=0 || g_stops[1].ticket!=0)
+        {
+         DeleteStops();
+         return;
+        }
+      if(g_tick.time>=g_marketNext)
          EnterOnCandle();
+     }
+   else if(newBar)
+      EnterOnCandle();
   }
 
 //+------------------------------------------------------------------+
@@ -294,7 +306,7 @@ void ApplyMode()
       else
         {
          g_set.name="Осторожный";
-         g_set.stopOrders=true;
+         g_set.stopOrders=false;
          g_set.byTrend=true;
          g_set.reverse=false;
          g_set.maPeriod=6000;                 // 6000 минут = SMA(100) на часовом графике
@@ -546,15 +558,20 @@ void ManageStopOrders()
   }
 
 //+------------------------------------------------------------------+
-//| Режим «Видео 1»: вход по рынку на открытии свечи                 |
+//| Вход по рынку: по тренду, для Видео 1 также фильтр свечи          |
 //+------------------------------------------------------------------+
 void EnterOnCandle()
   {
    if(g_pos.ticket!=0 || !SpreadOk())
       return;
-   const double body=iClose(_Symbol,PERIOD_M1,1)-iOpen(_Symbol,PERIOD_M1,1);
-   if(body*g_trend<=0.0)               // прошлая свеча должна закрыться по тренду
+   if(g_trend==0)
       return;
+   if(InpMode==BOT_VIDEO1)
+     {
+      const double body=iClose(_Symbol,PERIOD_M1,1)-iOpen(_Symbol,PERIOD_M1,1);
+      if(body*g_trend<=0.0)            // прошлая свеча должна закрыться по тренду
+         return;
+     }
    const double enterAt=(g_trend>0 ? g_tick.ask : g_tick.bid);
    const double leaveAt=(g_trend>0 ? g_tick.bid : g_tick.ask);
    const double sl=Norm(leaveAt-g_trend*MathMax(g_set.stop,MinGap()));
@@ -569,6 +586,8 @@ void EnterOnCandle()
    r.sl          =sl;
    r.deviation   =Deviation();
    r.type_filling=MarketFilling();
+   // Даже при отказе возможна задержка ответа/отображения на сервере.
+   g_marketNext=g_tick.time+2;
    Send(r,"открыть сделку");
   }
 
