@@ -3,7 +3,7 @@
 //|     Золото (XAUUSD), график M1: вход на импульсе + трейлинг-стоп |
 //+------------------------------------------------------------------+
 #property copyright   "GoldTrailBot"
-#property version     "1.60"
+#property version     "1.70"
 #property description "Советник для золота (XAUUSD), график M1."
 #property description "Входит на импульсе и подтягивает стоп-лосс вслед за ценой."
 #property description "Сначала проверьте на демо-счёте: прибыль не гарантирована."
@@ -13,7 +13,8 @@ enum ENUM_BOT_MODE
    BOT_CALM,     // Осторожный: по тренду, широкий стоп
    BOT_VIDEO1,   // Как видео 1: SMA(100), трейлинг $1
    BOT_VIDEO2,   // Как видео 2: BUY STOP и SELL STOP в $0.30
-   BOT_ENGULF    // Поглощение + тренд SMA(10)
+   BOT_ENGULF,   // Поглощение + тренд SMA(10)
+   BOT_PULSE     // По кадрам PulsePips (только демо и тестер)
   };
 
 input group "Основное"
@@ -78,6 +79,7 @@ TradeInfo g_old;                       // прежняя сделка, кото�
 TradeInfo g_stops[2];                  // [0] BUY STOP, [1] SELL STOP
 TradeInfo g_extra;                     // повторный стоп-ордер, его надо удалить
 datetime  g_seenAt[2];                 // когда стоп-ордер последний раз был на месте
+datetime  g_pulseMoveAt[2];            // не менять ордера чаще раза в секунду
 MqlTick   g_tick;                      // последняя цена
 int       g_ma=INVALID_HANDLE;         // красная линия
 int       g_atr=INVALID_HANDLE;        // средняя минутная свеча за сутки
@@ -117,6 +119,12 @@ long      g_lookOld[];                 // и какими они были
 //+------------------------------------------------------------------+
 int OnInit()
   {
+   if(InpMode==BOT_PULSE && MQLInfoInteger(MQL_TESTER)==0 &&
+      AccountInfoInteger(ACCOUNT_TRADE_MODE)!=ACCOUNT_TRADE_MODE_DEMO)
+     {
+      Alert("Режим Pulse: только демо-счёт или тестер. Реальная торговля заблокирована.");
+      return(INIT_FAILED);
+     }
    if(InpLot<=0.0 || InpRiskPercent<0.0 || InpRiskPercent>100.0 || InpDayLoss<0.0 ||
       InpHourFrom<0 || InpHourFrom>24 || InpHourTo<0 || InpHourTo>24 || InpFridayHour<0 || InpFridayHour>23 ||
       InpEntry<0.0 || InpStopLoss<0.0 || InpTrailStart<0.0 || InpTrail<0.0 || InpMAPeriod<0 || InpMaxSpread<0.0)
@@ -138,6 +146,8 @@ int OnInit()
    g_stopFilling=ORDER_FILLING_RETURN;
    g_seenAt[0]=0;
    g_seenAt[1]=0;
+   g_pulseMoveAt[0]=0;
+   g_pulseMoveAt[1]=0;
    g_logTime=0;
    g_status="жду цену от брокера";
 
@@ -181,7 +191,7 @@ void OnDeinit(const int reason)
    if(MQLInfoInteger(MQL_TESTER)==0)
      {
       //--- без присмотра стоп-ордера не оставляем; открытую сделку держит её стоп-лосс
-      if(Blocked()=="")
+      if(Blocked()=="" && (InpMode!=BOT_PULSE || AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO))
         {
          g_pauseUntil=0;
          FindTrades();
@@ -202,6 +212,9 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
   {
+   if(InpMode==BOT_PULSE && MQLInfoInteger(MQL_TESTER)==0 &&
+      AccountInfoInteger(ACCOUNT_TRADE_MODE)!=ACCOUNT_TRADE_MODE_DEMO)
+      return;
    if(!SymbolInfoTick(_Symbol,g_tick) || g_tick.bid<=0.0 || g_tick.ask<=0.0)
       return;
    const bool newBar=IsNewBar();
@@ -216,6 +229,9 @@ void OnTick()
    if(g_old.ticket!=0)
       ClosePosition(g_old);
    DeleteStop(g_extra);
+   // При открытии позиции стараемся сразу убрать оба отложенных ордера.
+   if(InpMode==BOT_PULSE && (g_pos.ticket!=0 || g_old.ticket!=0))
+      DeleteStops();
 
 //--- дневной лимит или выходные: закрываем всё
    g_status=TimeToStop();
@@ -240,7 +256,9 @@ void OnTick()
       g_status=g_error;
       return;
      }
-   if(g_set.stopOrders)
+   if(InpMode==BOT_PULSE)
+      ManagePulseOrders();
+   else if(g_set.stopOrders)
       ManageStopOrders();
    else if(InpMode==BOT_CALM || InpMode==BOT_ENGULF)
      {
@@ -305,6 +323,16 @@ void ApplyMode()
          g_set.maPeriod=100;
          g_set.maxSpread=0.20;
          SetDistances(0.30,0.30,AT_ONCE,0.30);
+        }
+      else if(InpMode==BOT_PULSE)
+        {
+         g_set.name="Pulse по кадрам (демо)";
+         g_set.stopOrders=true;
+         g_set.byTrend=false;
+         g_set.reverse=false;
+         g_set.maPeriod=10;
+         g_set.maxSpread=0.80;
+         SetDistances(1.50,3.00,AT_ONCE,1.00);
         }
       else
         {
@@ -557,6 +585,45 @@ void ManageStopOrders()
       else
          if(g_tick.time-g_seenAt[k]>=2)   // терминал показывает новые ордера и сделки с задержкой
             PlaceStop(k,price,sl);
+     }
+  }
+
+// Пара стоп-ордеров приближённо следует за ценой в обе стороны.
+// Ордера независимы у брокера: удаление второго не атомарно.
+bool PulseNeedsMove(const double current,const double target,const double threshold)
+  {
+   return(MathAbs(current-target)>=threshold);
+  }
+
+void ManagePulseOrders()
+  {
+   if(g_pos.ticket!=0 || g_old.ticket!=0 || g_extra.ticket!=0)
+      return; // удаление уже запрошено в OnTick; не ставим новые
+   if(!SpreadOk())
+     {
+      DeleteStops();
+      return;
+     }
+   const double spread=g_tick.ask-g_tick.bid;
+   const double distance=MathMax(g_set.entry,MinGap());
+   for(int k=0;k<2;k++)
+     {
+      const int dir=(k==0 ? 1 : -1);
+      const double from=(dir>0 ? g_tick.ask : g_tick.bid);
+      const double price=Norm(from+dir*distance);
+      const double sl=Norm(price-dir*(spread+MathMax(g_set.stop,MinGap())));
+      if(g_stops[k].ticket!=0)
+        {
+         if(g_tick.time>g_pulseMoveAt[k] &&
+            PulseNeedsMove(g_stops[k].price,price,Step(distance)) &&
+            !Frozen(from,g_stops[k].price))
+           {
+            g_pulseMoveAt[k]=g_tick.time;
+            MoveStop(g_stops[k],price,sl);
+           }
+        }
+      else if(g_tick.time-g_seenAt[k]>=2)
+         PlaceStop(k,price,sl);
      }
   }
 
