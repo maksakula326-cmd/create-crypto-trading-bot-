@@ -3,7 +3,7 @@
 //|     Золото (XAUUSD), график M1: вход на импульсе + трейлинг-стоп |
 //+------------------------------------------------------------------+
 #property copyright   "GoldTrailBot"
-#property version     "1.70"
+#property version     "1.80"
 #property description "Советник для золота (XAUUSD), график M1."
 #property description "Входит на импульсе и подтягивает стоп-лосс вслед за ценой."
 #property description "Сначала проверьте на демо-счёте: прибыль не гарантирована."
@@ -14,7 +14,8 @@ enum ENUM_BOT_MODE
    BOT_VIDEO1,   // Как видео 1: SMA(100), трейлинг $1
    BOT_VIDEO2,   // Как видео 2: BUY STOP и SELL STOP в $0.30
    BOT_ENGULF,   // Поглощение + тренд SMA(10)
-   BOT_PULSE     // По кадрам PulsePips (только демо и тестер)
+   BOT_PULSE,    // По кадрам PulsePips (только демо и тестер)
+   BOT_REVERSE   // Встречный ордер и переворот (только демо и тестер)
   };
 
 input group "Основное"
@@ -119,10 +120,10 @@ long      g_lookOld[];                 // и какими они были
 //+------------------------------------------------------------------+
 int OnInit()
   {
-   if(InpMode==BOT_PULSE && MQLInfoInteger(MQL_TESTER)==0 &&
+   if((InpMode==BOT_PULSE || InpMode==BOT_REVERSE) && MQLInfoInteger(MQL_TESTER)==0 &&
       AccountInfoInteger(ACCOUNT_TRADE_MODE)!=ACCOUNT_TRADE_MODE_DEMO)
      {
-      Alert("Режим Pulse: только демо-счёт или тестер. Реальная торговля заблокирована.");
+      Alert("Этот режим: только демо-счёт или тестер. Реальная торговля заблокирована.");
       return(INIT_FAILED);
      }
    if(InpLot<=0.0 || InpRiskPercent<0.0 || InpRiskPercent>100.0 || InpDayLoss<0.0 ||
@@ -157,6 +158,11 @@ int OnInit()
       g_tickSize=_Point;
    g_hedging=(AccountInfoInteger(ACCOUNT_MARGIN_MODE)==ACCOUNT_MARGIN_MODE_RETAIL_HEDGING);
    g_ui=(MQLInfoInteger(MQL_TESTER)==0 || MQLInfoInteger(MQL_VISUAL_MODE)!=0);
+   if(InpMode==BOT_REVERSE && !g_hedging)
+     {
+      Alert("Режим переворота требует счёт Hedge.");
+      return(INIT_FAILED);
+     }
 
    g_ma=iMA(_Symbol,PERIOD_M1,g_set.maPeriod,0,MODE_SMA,PRICE_CLOSE);
    g_atr=iATR(_Symbol,PERIOD_M1,DAY_BARS);
@@ -191,7 +197,7 @@ void OnDeinit(const int reason)
    if(MQLInfoInteger(MQL_TESTER)==0)
      {
       //--- без присмотра стоп-ордера не оставляем; открытую сделку держит её стоп-лосс
-      if(Blocked()=="" && (InpMode!=BOT_PULSE || AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO))
+      if(Blocked()=="" && ((InpMode!=BOT_PULSE && InpMode!=BOT_REVERSE) || AccountInfoInteger(ACCOUNT_TRADE_MODE)==ACCOUNT_TRADE_MODE_DEMO))
         {
          g_pauseUntil=0;
          FindTrades();
@@ -212,7 +218,7 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTick()
   {
-   if(InpMode==BOT_PULSE && MQLInfoInteger(MQL_TESTER)==0 &&
+   if((InpMode==BOT_PULSE || InpMode==BOT_REVERSE) && MQLInfoInteger(MQL_TESTER)==0 &&
       AccountInfoInteger(ACCOUNT_TRADE_MODE)!=ACCOUNT_TRADE_MODE_DEMO)
       return;
    if(!SymbolInfoTick(_Symbol,g_tick) || g_tick.bid<=0.0 || g_tick.ask<=0.0)
@@ -243,6 +249,13 @@ void OnTick()
       return;
      }
    TrailPosition();
+   // Переворот ещё не завершён: пока старая позиция видна, не ставим новых ордеров.
+   if(InpMode==BOT_REVERSE && g_old.ticket!=0)
+     {
+      DeleteStops();
+      g_status="жду закрытия прежней позиции";
+      return;
+     }
 
 //--- перерыв: сделку ведём, новых не открываем
    g_status=TimeToRest();
@@ -256,7 +269,9 @@ void OnTick()
       g_status=g_error;
       return;
      }
-   if(InpMode==BOT_PULSE)
+   if(InpMode==BOT_REVERSE)
+      ManageReverseOrders();
+   else if(InpMode==BOT_PULSE)
       ManagePulseOrders();
    else if(g_set.stopOrders)
       ManageStopOrders();
@@ -323,6 +338,16 @@ void ApplyMode()
          g_set.maPeriod=100;
          g_set.maxSpread=0.20;
          SetDistances(0.30,0.30,AT_ONCE,0.30);
+        }
+      else if(InpMode==BOT_REVERSE)
+        {
+         g_set.name="Встречный ордер и переворот (демо)";
+         g_set.stopOrders=true;
+         g_set.byTrend=false;
+         g_set.reverse=true;
+         g_set.maPeriod=10;
+         g_set.maxSpread=0.80;
+         SetDistances(1.50,3.00,AT_ONCE,3.00);
         }
       else if(InpMode==BOT_PULSE)
         {
@@ -625,6 +650,50 @@ void ManagePulseOrders()
       else if(g_tick.time-g_seenAt[k]>=2)
          PlaceStop(k,price,sl);
      }
+  }
+
+// При отсутствии позиции пара следует за ценой в обе стороны. В позиции
+// оставляем только встречный ордер и подтягиваем его вслед за прибылью.
+void ManageReverseOrders()
+  {
+   if(g_old.ticket!=0 || g_extra.ticket!=0)
+      return;
+   if(!SpreadOk())
+     {
+      DeleteStops();
+      return;
+     }
+   if(g_pos.ticket==0)
+     {
+      ManagePulseOrders();
+      return;
+     }
+   const int same=(g_pos.dir>0 ? 0 : 1);
+   const int opposite=1-same;
+   if(g_stops[same].ticket!=0)
+     {
+      DeleteStop(g_stops[same]);
+      return; // дождаться подтверждения удаления
+     }
+   const int dir=(opposite==0 ? 1 : -1);
+   const double from=(dir>0 ? g_tick.ask : g_tick.bid);
+   const double distance=MathMax(g_set.entry,MinGap());
+   const double price=Norm(from+dir*distance);
+   const double spread=g_tick.ask-g_tick.bid;
+   const double sl=Norm(price-dir*(spread+MathMax(g_set.stop,MinGap())));
+   if(g_stops[opposite].ticket!=0)
+     {
+      // Отступ только уменьшается относительно движения в пользу позиции.
+      if(g_tick.time>g_pulseMoveAt[opposite] &&
+         (g_stops[opposite].price-price)*dir>=Step(distance) &&
+         !Frozen(from,g_stops[opposite].price))
+        {
+         g_pulseMoveAt[opposite]=g_tick.time;
+         MoveStop(g_stops[opposite],price,sl);
+        }
+     }
+   else if(g_tick.time-g_seenAt[opposite]>=2)
+      PlaceStop(opposite,price,sl);
   }
 
 // Две закрытые свечи M1: тело последней покрывает тело предыдущей.

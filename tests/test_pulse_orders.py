@@ -34,6 +34,7 @@ double Norm(double p){return std::round(p*100.0)/100.0;}
 bool SpreadOk(){return !wide;}
 bool Frozen(double,double){return freeze;}
 void DeleteStops(){deletes++;}
+void DeleteStop(const TradeInfo&){deletes++;}
 void PlaceStop(int k,double price,double sl){places++;g_stops[k].ticket=k+1;g_stops[k].dir=k==0?1:-1;g_stops[k].price=price;g_stops[k].sl=sl;g_seenAt[k]=g_tick.time;}
 void MoveStop(const TradeInfo& order,double price,double sl){moves++;int k=order.dir>0?0:1;g_stops[k].price=price;g_stops[k].sl=sl;}
 ''' + functions + r'''
@@ -55,6 +56,25 @@ int main(){
   wide=false;g_extra.ticket=1;ManagePulseOrders();assert(places==2);
   g_extra.ticket=0;g_stops[0].ticket=0;g_seenAt[0]=g_tick.time;
   ManagePulseOrders();assert(places==2); // wait for visibility after order placement
+  // Reverse mode: when flat it uses the same two-order manager.
+  g_stops[0]={};g_stops[1]={};g_seenAt[0]=0;g_seenAt[1]=0;
+  g_pos={};g_tick.time+=3;g_tick.bid=100;g_tick.ask=100.2;
+  int before=places;ManageReverseOrders();assert(places==before+2);
+  // A position exists: remove a same-direction residual order and wait.
+  g_pos.ticket=20;g_pos.dir=1;int old_deletes=deletes;
+  ManageReverseOrders();assert(deletes==old_deletes+1);
+  g_stops[0]={};g_tick.time++;g_tick.bid=102;g_tick.ask=102.2;
+  int old_moves=moves;ManageReverseOrders();
+  assert(moves==old_moves+1 && near(g_stops[1].price,100.5));
+  // A falling price must not pull the reversal order further away.
+  g_tick.time++;g_tick.bid=101.5;g_tick.ask=101.7;
+  ManageReverseOrders();assert(moves==old_moves+1);
+  // Never issue new orders while the previous position remains open.
+  g_old.ticket=10;before=places;old_moves=moves;
+  ManageReverseOrders();assert(places==before && moves==old_moves);
+  g_old.ticket=0;g_pos.dir=-1;g_stops[1]={};g_stops[0]={};
+  g_seenAt[0]=0;g_tick.time++;before=places;
+  ManageReverseOrders();assert(places==before+1 && g_stops[0].ticket!=0);
   return 0;
 }
 '''
